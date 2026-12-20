@@ -194,15 +194,7 @@ describe("QuoteRuntime", () => {
 
   it("alerts when a manual refresh cannot run without credentials", async () => {
     let alerts = 0;
-    const runtime = createRuntime({
-      settings: {
-        schemaVersion: 1,
-        clientId: "c",
-        clientSecret: "s",
-        renderMode: "realtime",
-        signalDurationSec: 5,
-      },
-    });
+    const runtime = createRuntime();
     const action = {
       id: "key-refresh-error",
       setImage: async () => undefined,
@@ -820,6 +812,7 @@ describe("QuoteRuntime", () => {
     expect(quotes.get("005930")).toMatchObject({
       highPrice: "120",
       lowPrice: "105",
+      sparkline: [100, 108],
     });
     await runtime.destroy();
   });
@@ -1229,6 +1222,9 @@ describe("QuoteRuntime", () => {
     const restoredPlan = setSymbols.mock.calls.at(-1)?.[0] ?? [];
     expect(restoredPlan).toHaveLength(100);
     expect(restoredPlan.map(([symbol]) => symbol)).toContain("T100");
+    // Admission alone is not a subscription confirmation.
+    expect(runtime.quoteStatus("key-100")?.live).toBe(false);
+    vi.spyOn(runtime.socket, "isSubscribed").mockImplementation((symbol) => symbol === "T100");
     expect(runtime.quoteStatus("key-100")).toEqual({
       status: "ready",
       message: undefined,
@@ -1301,4 +1297,399 @@ describe("QuoteRuntime", () => {
     });
     await runtime.destroy();
   });
+
+  it("isolates a delisted/404 symbol in batch price refresh while keeping healthy symbols ready", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+      const url = typeof input === "string" ? input : (input as Request).url;
+      if (url.includes("/oauth2/token")) {
+        return jsonResponse({ access_token: "t", expires_in: 3600 });
+      }
+      if (url.includes("/api/v1/stocks")) {
+        return jsonResponse({
+          result: [
+            { symbol: "005930", name: "삼성전자", market: "KOSPI", currency: "KRW", status: "ACTIVE" },
+            { symbol: "OLD1", name: "구종목", market: "KOSPI", currency: "KRW", status: "DELISTED" },
+            { symbol: "MISS1", name: "미싱", market: "KOSPI", currency: "KRW", status: "ACTIVE" },
+          ],
+        });
+      }
+      if (url.includes("/api/v1/prices")) {
+        const parsed = new URL(url);
+        const syms = (parsed.searchParams.get("symbols") ?? "").split(",");
+        if (syms.includes("MISS1") || syms.includes("OLD1")) {
+          return new Response(
+            JSON.stringify({ error: { code: "stock-not-found", message: "not found" } }),
+            { status: 404, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return jsonResponse({
+          result: syms.map((symbol) => ({
+            symbol,
+            timestamp: "2026-09-07T01:00:00Z",
+            lastPrice: "74000",
+            currency: "KRW",
+          })),
+        });
+      }
+      if (url.includes("/api/v1/candles")) {
+        return jsonResponse({ result: { candles: [] } });
+      }
+      if (url.includes("/api/v1/price-limits")) {
+        return jsonResponse({
+          result: { timestamp: "2026-09-07T01:00:00Z", upperLimitPrice: "90000", lowerLimitPrice: "50000", currency: "KRW" },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    const customRuntime = createRuntime({
+      fetch,
+      settings: {
+        schemaVersion: 1,
+        clientId: "c",
+        clientSecret: "s",
+        renderMode: "realtime",
+        signalDurationSec: 5,
+      },
+      WebSocketImpl: StubWebSocket as unknown as ConstructorParameters<
+        typeof import("./toss/websocket.js").TossWebSocket
+      >[1]["WebSocketImpl"],
+    });
+    const customSetSymbols = vi.spyOn(customRuntime.socket, "setSymbols").mockImplementation(() => undefined);
+    const internals = customRuntime as unknown as {
+      bindings: Map<string, {
+        action: { id: string; setImage(image: string): Promise<void> };
+        generation: number;
+        settings: Record<string, unknown>;
+      }>;
+      performRefresh(symbols?: readonly string[]): Promise<void>;
+    };
+    for (const sym of ["005930", "OLD1", "MISS1"]) {
+      internals.bindings.set(`k-${sym}`, {
+        action: { id: `k-${sym}`, setImage: async () => undefined },
+        generation: 1,
+        settings: { schemaVersion: 1, symbol: sym, name: sym, market: "KR", currency: "KRW", keyBehavior: "refresh" },
+      });
+    }
+
+    await internals.performRefresh();
+    expect(customRuntime.quoteStatus("k-005930")).toMatchObject({ status: "ready" });
+    expect(customRuntime.quoteStatus("k-OLD1")).toMatchObject({
+      status: "invalid-symbol",
+      message: "상장폐지된 종목입니다.",
+    });
+    expect(customRuntime.quoteStatus("k-MISS1")).toMatchObject({
+      status: "invalid-symbol",
+      message: "종목을 찾을 수 없습니다.",
+    });
+    expect(customSetSymbols.mock.calls.at(-1)?.[0]).toEqual([["005930", "KR"]]);
+
+    await customRuntime.destroy();
+  });
+
+  it("retains daily candles when REST price timestamp is null", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+      const url = typeof input === "string" ? input : (input as Request).url;
+      if (url.includes("/oauth2/token")) {
+        return jsonResponse({ access_token: "t", expires_in: 3600 });
+      }
+      if (url.includes("/api/v1/stocks")) {
+        return jsonResponse({
+          result: [{ symbol: "005930", name: "삼성전자", market: "KOSPI", currency: "KRW" }],
+        });
+      }
+      if (url.includes("/api/v1/prices")) {
+        return jsonResponse({
+          result: [{ symbol: "005930", timestamp: null, lastPrice: "72000", currency: "KRW" }],
+        });
+      }
+      if (url.includes("/api/v1/candles")) {
+        return jsonResponse({
+          result: {
+            candles: [
+              { timestamp: "2026-09-07T00:00:00+09:00", closePrice: "72000", currency: "KRW" },
+              { timestamp: "2026-09-04T00:00:00+09:00", closePrice: "70000", currency: "KRW" },
+            ],
+          },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    const runtime = createRuntime({
+      fetch,
+      settings: {
+        schemaVersion: 1,
+        clientId: "c",
+        clientSecret: "s",
+        renderMode: "realtime",
+        signalDurationSec: 5,
+      },
+      WebSocketImpl: StubWebSocket as unknown as ConstructorParameters<
+        typeof import("./toss/websocket.js").TossWebSocket
+      >[1]["WebSocketImpl"],
+    });
+    const internals = runtime as unknown as {
+      quotes: Map<string, Record<string, unknown>>;
+      performRefresh(symbols?: readonly string[]): Promise<void>;
+    };
+    await internals.performRefresh(["005930"]);
+    expect(internals.quotes.get("005930")).toMatchObject({
+      referencePrice: "70000",
+      sparkline: [70000, 72000],
+      status: "ready",
+    });
+    await runtime.destroy();
+  });
+
+  it("recovers a stale quote to ready on valid REST refresh even when the cached tick timestamp is newer", async () => {
+    const runtime = createRuntime({
+      settings: {
+        schemaVersion: 1,
+        clientId: "c",
+        clientSecret: "s",
+        renderMode: "realtime",
+        signalDurationSec: 5,
+      },
+    });
+    const rest = (runtime as unknown as {
+      rest: {
+        getStocks: () => Promise<unknown[]>;
+        getPrices: () => Promise<unknown[]>;
+        getCandles: () => Promise<unknown[]>;
+        getPriceLimit: () => Promise<unknown>;
+      };
+    }).rest;
+    rest.getStocks = async () => [
+      { symbol: "005930", name: "삼성전자", market: "KOSPI", currency: "KRW" },
+    ];
+    rest.getPrices = async () => [
+      { symbol: "005930", lastPrice: "71000", timestamp: "2026-09-07T01:00:00Z", currency: "KRW" },
+    ];
+    rest.getCandles = async () => [];
+    rest.getPriceLimit = async () => ({});
+    const quotes = (runtime as unknown as {
+      quotes: Map<string, Record<string, unknown>>;
+    }).quotes;
+    quotes.set("005930", {
+      symbol: "005930",
+      market: "KR",
+      lastPrice: "72000",
+      timestamp: "2026-09-07T01:05:00Z",
+      sessionDate: "2026-09-07",
+      status: "stale",
+      message: "시세가 지연되었습니다.",
+      signalMemory: {},
+    });
+
+    await (runtime as unknown as {
+      performRefresh(symbols: readonly string[]): Promise<void>;
+    }).performRefresh(["005930"]);
+
+    expect(quotes.get("005930")).toMatchObject({
+      lastPrice: "72000",
+      timestamp: "2026-09-07T01:05:00Z",
+      status: "ready",
+      message: undefined,
+    });
+    await runtime.destroy();
+  });
+
+  it("appends lastPrice to the last 9 completed closes during pre-regular-market US Day Market", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+      const url = typeof input === "string" ? input : (input as Request).url;
+      if (url.includes("/oauth2/token")) {
+        return jsonResponse({ access_token: "t", expires_in: 3600 });
+      }
+      if (url.includes("/api/v1/stocks")) {
+        return jsonResponse({
+          result: [{ symbol: "AAPL", name: "애플", market: "NASDAQ", currency: "USD" }],
+        });
+      }
+      if (url.includes("/api/v1/prices")) {
+        return jsonResponse({
+          result: [{
+            symbol: "AAPL",
+            timestamp: "2026-12-21T11:00:00+09:00",
+            lastPrice: "200.50",
+            currency: "USD",
+          }],
+        });
+      }
+      if (url.includes("/api/v1/candles")) {
+        const candles = Array.from({ length: 10 }, (_, idx) => {
+          const day = String(18 - idx).padStart(2, "0");
+          return {
+            timestamp: `2026-12-${day}T14:00:00+09:00`,
+            closePrice: String(190 + (10 - idx)),
+            currency: "USD",
+          };
+        });
+        return jsonResponse({ result: { candles } });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    const runtime = createRuntime({
+      fetch,
+      settings: {
+        schemaVersion: 1,
+        clientId: "c",
+        clientSecret: "s",
+        renderMode: "realtime",
+        signalDurationSec: 5,
+      },
+      WebSocketImpl: StubWebSocket as unknown as ConstructorParameters<
+        typeof import("./toss/websocket.js").TossWebSocket
+      >[1]["WebSocketImpl"],
+    });
+    const internals = runtime as unknown as {
+      quotes: Map<string, Record<string, unknown>>;
+      performRefresh(symbols?: readonly string[]): Promise<void>;
+    };
+    await internals.performRefresh(["AAPL"]);
+    expect(internals.quotes.get("AAPL")?.sparkline).toEqual([
+      192, 193, 194, 195, 196, 197, 198, 199, 200, 200.5,
+    ]);
+    await runtime.destroy();
+  });
+
+  it("drops rejected symbols from WebSocket declarations and frees a slot for a capped symbol", async () => {
+    const runtime = createRuntime({
+      settings: {
+        schemaVersion: 1,
+        clientId: "c",
+        clientSecret: "s",
+        renderMode: "realtime",
+        signalDurationSec: 5,
+      },
+    });
+    (runtime.socket as unknown as { state: string }).state = "connected";
+    const { options } = runtime.socket as unknown as {
+      options: import("./toss/websocket.js").SocketOptions;
+    };
+    const setSymbols = vi.spyOn(runtime.socket, "setSymbols").mockImplementation(() => undefined);
+    const internals = runtime as unknown as {
+      bindings: Map<string, {
+        action: { id: string; setImage(image: string): Promise<void> };
+        generation: number;
+        settings: Record<string, unknown>;
+      }>;
+      quotes: Map<string, Record<string, unknown>>;
+      reconcileSubscriptions(): void;
+    };
+    for (let index = 0; index <= 100; index += 1) {
+      const symbol = `T${String(index).padStart(3, "0")}`;
+      internals.bindings.set(`key-${index}`, {
+        action: { id: `key-${index}`, setImage: async () => undefined },
+        generation: 1,
+        settings: {
+          schemaVersion: 1,
+          symbol,
+          name: symbol,
+          market: "US",
+          currency: "USD",
+          keyBehavior: "refresh",
+        },
+      });
+      internals.quotes.set(symbol, {
+        symbol,
+        info: { symbol, name: symbol, market: "NASDAQ", currency: "USD" },
+        market: "US",
+        lastPrice: "100.00",
+        status: "ready",
+        signalMemory: {},
+      });
+    }
+    internals.reconcileSubscriptions();
+    expect(setSymbols.mock.calls.at(-1)?.[0]).toHaveLength(100);
+    expect(setSymbols.mock.calls.at(-1)?.[0].map(([s]) => s)).not.toContain("T100");
+
+    options.onRejected?.("trade:us:T000", "stock-not-found");
+    options.onSubscriptions?.();
+    const updatedPlan = setSymbols.mock.calls.at(-1)?.[0] ?? [];
+    expect(updatedPlan).toHaveLength(100);
+    expect(updatedPlan.map(([s]) => s)).not.toContain("T000");
+    expect(updatedPlan.map(([s]) => s)).toContain("T100");
+    expect(runtime.quoteStatus("key-100")?.live).toBe(false);
+    vi.spyOn(runtime.socket, "isSubscribed").mockImplementation((symbol) => symbol === "T100");
+    expect(runtime.quoteStatus("key-100")).toEqual({
+      status: "ready",
+      message: undefined,
+      live: true,
+    });
+    await runtime.destroy();
+  });
+
+  it("persists viewMode via action.setSettings on toggle-view keyDown", async () => {
+    const saved: unknown[] = [];
+    const runtime = createRuntime();
+    const action = {
+      id: "key-persist-toggle",
+      setImage: async () => undefined,
+      setSettings: async (settings: unknown) => {
+        saved.push(settings);
+      },
+    };
+    await runtime.appear(action, {
+      symbol: "005930",
+      name: "삼성전자",
+      market: "KR",
+      currency: "KRW",
+      keyBehavior: "toggle-view",
+      viewMode: "chart",
+    });
+
+    await runtime.keyDown(action);
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ viewMode: "detail" });
+
+    await runtime.keyDown(action);
+    expect(saved).toHaveLength(2);
+    expect(saved[1]).toMatchObject({ viewMode: "chart" });
+    await runtime.destroy();
+  });
+});
+
+it("reuses completed history but updates REST ranges and reloads on manual refresh, expiry or a new session", async () => {
+  const runtime = createRuntime({ settings: { clientId: "client", clientSecret: "secret" } });
+  vi.spyOn(runtime.socket, "setSymbols").mockImplementation(() => undefined);
+  vi.spyOn(runtime.rest, "getStocks").mockResolvedValue([
+    { symbol: "005930", name: "삼성전자", market: "KOSPI", currency: "KRW" },
+  ]);
+  let timestamp = "2026-12-21T09:00:00+09:00";
+  let lastPrice = "100";
+  vi.spyOn(runtime.rest, "getPrices").mockImplementation(async () => [
+    { symbol: "005930", lastPrice, timestamp, currency: "KRW" },
+  ]);
+  const candles = vi.spyOn(runtime.rest, "getCandles").mockResolvedValue([
+    { timestamp: "2026-12-18T00:00:00+09:00", closePrice: "98", currency: "KRW" },
+  ]);
+  const limits = vi.spyOn(runtime.rest, "getPriceLimit")
+    .mockResolvedValueOnce({ timestamp: "2026-12-18T09:00:00+09:00", currency: "KRW", upperLimitPrice: "120" })
+    .mockImplementation(async () => ({ timestamp, currency: "KRW", upperLimitPrice: "130" }));
+  const action = { id: "key", setImage: async () => undefined };
+  const state = runtime as unknown as {
+    performRefresh(): Promise<void>;
+    quotes: Map<string, import("./runtime/quote-state.js").QuoteState>;
+  };
+  try {
+    await runtime.appear(action, { symbol: "005930", market: "KR", keyBehavior: "refresh" });
+    const quote = state.quotes.get("005930")!;
+    expect(quote.priceLimit).toBeUndefined();
+    timestamp = "2026-12-21T09:01:00+09:00";
+    lastPrice = "101";
+    await state.performRefresh();
+    expect(candles).toHaveBeenCalledTimes(1);
+    expect(quote).toMatchObject({
+      highPrice: "101", lowPrice: "100", sparkline: [98, 101], priceLimit: { upper: 130 },
+    });
+    await runtime.keyDown(action);
+    expect(candles).toHaveBeenCalledTimes(2);
+    quote.historyLoadedAt = Date.now() - 300_000;
+    await state.performRefresh();
+    expect(candles).toHaveBeenCalledTimes(3);
+    expect(limits).toHaveBeenCalledTimes(2);
+    timestamp = "2026-12-22T09:01:00+09:00";
+    await state.performRefresh();
+    expect(candles).toHaveBeenCalledTimes(4);
+    expect(limits).toHaveBeenCalledTimes(3);
+  } finally { await runtime.destroy(); }
 });

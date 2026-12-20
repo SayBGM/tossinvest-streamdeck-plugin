@@ -74,3 +74,14 @@ describe("signalSessionKey", () => {
     expect(key).toBe("2026-09-07:180.00");
   });
 });
+
+it("includes the last US regular close once day-market starts and keeps the session across midnight", () => {
+  const candles = [
+    { timestamp: "2026-10-05T13:00:00+09:00", closePrice: "110" },
+    { timestamp: "2026-10-02T13:00:00+09:00", closePrice: "100" },
+  ];
+  const dayMarket = "2026-10-06T09:00:00+09:00";
+  expect(movingAverage(candles, 2, dayMarket, "US")).toBe(105);
+  expect(signalSessionKey("110", dayMarket, "US")).toBe("2026-10-06:110");
+  expect(signalSessionKey("110", "2026-10-06T13:00:00+09:00", "US")).toBe("2026-10-06:110");
+});

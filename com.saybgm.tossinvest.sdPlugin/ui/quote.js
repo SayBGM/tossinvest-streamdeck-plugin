@@ -702,6 +702,15 @@
     });
   }
 
+  var openTossLink = $("openTossInvest");
+  if (openTossLink) {
+    openTossLink.addEventListener("click", function (e) {
+      if (typeof openUrl === "function" && openUrl(openTossLink.href)) {
+        e.preventDefault();
+      }
+    });
+  }
+
   renderGlobal();
   renderAction();
   updateStepVisibility();

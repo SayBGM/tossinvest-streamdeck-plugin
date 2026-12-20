@@ -5,7 +5,7 @@ function redact(value: unknown, key = "", seen = new WeakSet<object>()): unknown
   if (typeof value === "string") {
     return value
       .replace(/Bearer\s+[A-Za-z0-9._~-]+/gi, "Bearer [REDACTED]")
-      .replace(/\b(?:c|s)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]");
+      .replace(/\b(?:c|s|tsck|tscs)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]");
   }
   if (typeof value !== "object" || value === null) return value;
   if (seen.has(value)) return "[CIRCULAR]";

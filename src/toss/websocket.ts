@@ -1,15 +1,10 @@
 import WebSocket from "ws";
 import type { Market, TradeTick } from "../types.js";
+import { isPriceText, dateTime } from "./response-validation.js";
 import { AuthSession } from "./auth-session.js";
 import { safeMessageForError, TossError } from "./errors.js";
 
 export type SocketState = "idle" | "connecting" | "connected" | "backoff" | "stopped";
-
-interface SubscriptionAck {
-  type?: unknown;
-  subscribed?: unknown;
-  rejected?: unknown;
-}
 
 interface ErrorFrame {
   type?: unknown;
@@ -33,6 +28,7 @@ export interface SocketOptions {
   readonly heartbeatTimeoutMs?: number;
   readonly onTick: (tick: TradeTick) => void;
   readonly onState?: (state: SocketState, detail?: string) => void;
+  readonly onSubscriptions?: () => void;
   readonly onRejected?: (target: string, reason: string) => void;
 }
 
@@ -64,8 +60,14 @@ export class TossWebSocket {
   private reconnectAttempt = 0;
   private stopped = false;
   private declarationId = 0;
+  private nextDeclareAt = 0;
+  private pendingId?: string;
+  private ackTimer?: ReturnType<typeof setTimeout>;
+  private readonly confirmed = new Set<string>();
   private connectEpoch = 0;
   private connectInFlight?: { readonly epoch: number; readonly operation: Promise<void> };
+  private activeToken?: string;
+  private lastClientSendAt = 0;
 
   constructor(private readonly auth: AuthSession, private readonly options: SocketOptions) {
     this.url = options.url ?? WS_URL;
@@ -84,8 +86,14 @@ export class TossWebSocket {
   get currentState(): SocketState { return this.state; }
 
   setSymbols(entries: ReadonlyArray<readonly [string, Market]>): void {
+    const next = new Map(entries.slice(0, 100));
+    if (next.size > 0 && next.size === this.desired.size &&
+        [...next].every(([symbol, market]) => this.desired.get(symbol) === market)) return;
+    for (const [symbol, market] of this.desired) {
+      if (next.get(symbol) !== market) this.confirmed.delete(symbol);
+    }
     this.desired.clear();
-    for (const [symbol, market] of entries.slice(0, 100)) this.desired.set(symbol, market);
+    for (const [symbol, market] of next) this.desired.set(symbol, market);
     if (this.desired.size === 0) {
       // A token request may still be pending while there is no socket object
       // to close. Advance the epoch so its continuation cannot open one.
@@ -97,6 +105,22 @@ export class TossWebSocket {
     }
     if (!this.socket && !this.reconnectTimer && !this.stopped) void this.connect();
     else if (this.state === "connected") this.scheduleDeclare();
+  }
+
+  notifyTokenIssued(accessToken: string): void {
+    if (
+      !this.stopped &&
+      this.desired.size > 0 &&
+      this.socket &&
+      this.activeToken &&
+      this.activeToken !== accessToken
+    ) {
+      void this.reconnect("token-rotated");
+    }
+  }
+
+  isSubscribed(symbol: string): boolean {
+    return this.state === "connected" && this.confirmed.has(symbol);
   }
 
   async reconnect(reason = "manual"): Promise<void> {
@@ -120,6 +144,7 @@ export class TossWebSocket {
 
   restart(): void {
     this.connectEpoch += 1;
+    this.cancelReconnect();
     if (!this.stopped) {
       this.reconnectAttempt = 0;
       this.stopSocket();
@@ -178,40 +203,43 @@ export class TossWebSocket {
       return;
     }
     this.socket = socket;
+    this.activeToken = token;
     this.startHandshakeTimeout(socket);
     socket.once("open", () => {
       if (this.socket !== socket || this.stopped) return;
       this.stopHandshakeTimeout();
-      this.reconnectAttempt = 0;
       this.setState("connected");
       this.startHeartbeat();
       this.declare();
     });
     socket.on("message", (raw) => {
       if (this.socket !== socket) return;
-      this.handleMessage(raw.toString());
+      this.handleMessage(raw.toString(), socket, token);
     });
     socket.once("unexpected-response", (_request, response) => {
       if (this.socket !== socket) return;
       const status = response.statusCode ?? 0;
-      if (status === 401) this.auth.invalidate();
-      const delay = status === 401 || status === 403 ? 30_000 : undefined;
+      if (status === 401) this.auth.invalidate(token);
+      const delay = status === 403
+        ? 30_000
+        : status === 401
+          ? (this.reconnectAttempt > 0 ? 30_000 : 1_000)
+          : undefined;
       this.reconnectFrom(socket, status === 403 ? "WTS 허용 IP를 확인해 주세요." : `websocket:${status}`, delay);
     });
     socket.on("error", (error) => {
       if (this.socket !== socket) return;
       this.reconnectFrom(socket, safeMessageForError(error));
     });
-    socket.once("close", (code, reason) => {
+    socket.once("close", (code) => {
       if (this.socket !== socket) return;
       this.socket = undefined;
-      this.stopHeartbeat();
-      this.stopHandshakeTimeout();
+      this.clearSocketState();
       if (this.stopped || this.desired.size === 0) {
         this.setState(this.stopped ? "stopped" : "idle");
         return;
       }
-      this.setState("backoff", `close:${code}:${reason.toString().slice(0, 80)}`);
+      this.setState("backoff", `close:${code}`);
       this.scheduleReconnect();
     });
   }
@@ -225,7 +253,24 @@ export class TossWebSocket {
     const declaration: Array<Record<string, unknown>> = [{ id }];
     if (kr.length > 0) declaration.push({ type: "trade:kr", codes: kr });
     if (us.length > 0) declaration.push({ type: "trade:us", codes: us });
-    try { socket.send(JSON.stringify(declaration)); } catch { /* close handler retries */ }
+    this.nextDeclareAt = this.now() + 200; // 5 declarations/sec, including the first
+    this.clearPendingAck();
+    this.pendingId = id;
+    this.ackTimer = this.setTimeoutImpl(() => {
+      if (this.pendingId === id) this.reconnectFrom(socket, "subscription-timeout");
+    }, 15_000);
+    try {
+      socket.send(JSON.stringify(declaration));
+      this.lastClientSendAt = this.now();
+    } catch {
+      this.reconnectFrom(socket, "subscription-send-failed");
+    }
+  }
+
+  private clearPendingAck(): void {
+    if (this.ackTimer !== undefined) this.clearTimeoutImpl(this.ackTimer);
+    this.ackTimer = undefined;
+    this.pendingId = undefined;
   }
 
   private scheduleDeclare(): void {
@@ -233,10 +278,10 @@ export class TossWebSocket {
     this.declarationTimer = this.setTimeoutImpl(() => {
       this.declarationTimer = undefined;
       this.declare();
-    }, 75);
+    }, Math.max(75, this.nextDeclareAt - this.now()));
   }
 
-  private handleMessage(raw: string): void {
+  private handleMessage(raw: string, socket: WebSocket, token: string): void {
     let payload: unknown;
     try { payload = JSON.parse(raw); } catch { return; }
     if (typeof payload !== "object" || payload === null) return;
@@ -248,26 +293,44 @@ export class TossWebSocket {
       return;
     }
     if (frame.type === "subscriptions") {
-      const ack = frame as SubscriptionAck;
-      if (Array.isArray(ack.rejected)) {
-        for (const item of ack.rejected) {
-          if (typeof item !== "object" || item === null) continue;
-          const rejected = item as Record<string, unknown>;
-          if (typeof rejected.target === "string") {
-            this.options.onRejected?.(rejected.target, typeof rejected.code === "string" ? rejected.code : "rejected");
-          }
-        }
+      if (!this.pendingId || frame.id !== this.pendingId ||
+          !Array.isArray(frame.subscribed) || !Array.isArray(frame.rejected)) return;
+      this.clearPendingAck();
+      this.reconnectAttempt = 0;
+      this.confirmed.clear();
+      const subscribed = new Set<unknown>(frame.subscribed);
+      for (const [symbol, market] of this.desired) {
+        if (subscribed.has(`trade:${market.toLowerCase()}:${symbol}`)) this.confirmed.add(symbol);
       }
+      for (const item of frame.rejected) {
+        if (typeof item !== "object" || !item || typeof item.target !== "string") continue;
+        const match = /^trade:(kr|us):(.+)$/.exec(item.target);
+        const symbol = match?.[2];
+        if (!symbol || this.desired.get(symbol)?.toLowerCase() !== match?.[1]) continue;
+        this.confirmed.delete(symbol);
+        this.desired.delete(symbol);
+        this.options.onRejected?.(item.target, typeof item.code === "string" ? item.code : "rejected");
+      }
+      this.options.onSubscriptions?.();
+      if (!this.desired.size && this.socket === socket) this.setSymbols([]);
       return;
     }
     if (frame.type === "error") {
-      const error = frame as ErrorFrame;
-      const code = typeof error.error?.code === "string" ? error.error.code : "unknown";
-      if (code === "server-shutdown") {
-        const socket = this.socket;
-        if (socket) this.reconnectFrom(socket, typeof error.error?.message === "string" ? error.error.message : code, 1_000);
-      } else {
-        this.setState("backoff", typeof error.error?.message === "string" ? error.error.message : code);
+      const code = (frame as ErrorFrame).error?.code;
+      if (code === "auth-revoked") {
+        this.auth.invalidate(token);
+        this.reconnectFrom(socket, code);
+      } else if (code === "server-shutdown") {
+        this.reconnectFrom(socket, code, 1_000);
+      } else if (frame.id === undefined || frame.id === this.pendingId) {
+        // A failed declaration leaves previous subscriptions and PING intact.
+        this.clearPendingAck();
+        if (code === "rate-limit-exceeded" || code === "internal-error") {
+          this.nextDeclareAt = this.now() + 1_000;
+          this.scheduleDeclare();
+        } else {
+          this.reconnectFrom(socket, "subscription-error");
+        }
       }
       return;
     }
@@ -276,15 +339,15 @@ export class TossWebSocket {
     const match = /^trade:(kr|us):(.+)$/.exec(frame.topic);
     if (!match) return;
     const data = frame.data as Record<string, unknown>;
-    if (typeof data.price !== "string" || typeof data.timestamp !== "string" ||
-      typeof data.currency !== "string") return;
+    const timestamp = dateTime(data.timestamp);
+    if (!isPriceText(data.price) || !timestamp || typeof data.currency !== "string") return;
     const symbol = match[2];
-    if (!symbol) return;
+    if (!symbol || !this.confirmed.has(symbol) || this.desired.get(symbol)?.toLowerCase() !== match[1]) return;
     this.options.onTick({
       symbol,
       market: match[1] === "kr" ? "KR" : "US",
       price: data.price,
-      timestamp: data.timestamp,
+      timestamp,
       currency: data.currency,
     });
   }
@@ -306,6 +369,11 @@ export class TossWebSocket {
     this.heartbeatTimer = this.setIntervalImpl(() => {
       const socket = this.socket;
       if (!socket || socket.readyState !== this.WebSocketImpl.OPEN || this.state !== "connected") return;
+      const maxIdleMs = Math.max(180_000, this.heartbeatIntervalMs * 3);
+      if (this.lastClientSendAt > 0 && this.now() - this.lastClientSendAt >= maxIdleMs) {
+        this.reconnectFrom(socket, "idle-expired", 1_000);
+        return;
+      }
       // 응답을 기다리는 PING이 있으면 다음 PING으로 deadline을 연장하지 않는다.
       if (this.heartbeatDeadlineTimer !== undefined) return;
       this.sendHeartbeat(socket);
@@ -328,6 +396,7 @@ export class TossWebSocket {
     }, this.heartbeatTimeoutMs);
     try {
       socket.send("PING");
+      this.lastClientSendAt = this.now();
     } catch {
       this.stopHeartbeatDeadline();
       this.reconnectFrom(socket, "heartbeat-send-failed");
@@ -371,10 +440,7 @@ export class TossWebSocket {
   private stopSocket(terminate = false): void {
     const socket = this.socket;
     this.socket = undefined;
-    this.stopHeartbeat();
-    this.stopHandshakeTimeout();
-    if (this.declarationTimer !== undefined) this.clearTimeoutImpl(this.declarationTimer);
-    this.declarationTimer = undefined;
+    this.clearSocketState();
     if (!socket) return;
     // Keep the error listener registered while a CONNECTING socket is closed.
     // ws can emit its connection error on a later tick; removing every
@@ -383,6 +449,18 @@ export class TossWebSocket {
       if (terminate) socket.terminate();
       else socket.close();
     } catch { /* ignored */ }
+  }
+
+  private clearSocketState(): void {
+    this.activeToken = undefined;
+    this.lastClientSendAt = 0;
+    this.stopHeartbeat();
+    this.stopHandshakeTimeout();
+    this.clearPendingAck();
+    this.confirmed.clear();
+    this.nextDeclareAt = 0;
+    if (this.declarationTimer !== undefined) this.clearTimeoutImpl(this.declarationTimer);
+    this.declarationTimer = undefined;
   }
 
   private cancelReconnect(): void {

@@ -51,13 +51,24 @@ export type QuoteActionSettingsV1 = JsonObject & {
   showCurrencySymbol?: boolean;
 };
 
+export type StockStatus = "SCHEDULED" | "ACTIVE" | "DELISTED" | (string & {});
+
+export interface KrMarketDetail {
+  readonly liquidationTrading: boolean;
+  readonly nxtSupported: boolean;
+  readonly krxTradingSuspended: boolean;
+  readonly nxtTradingSuspended?: boolean | null;
+}
+
 export interface StockInfo {
   readonly symbol: string;
   readonly name: string;
   readonly englishName?: string;
   readonly market: string;
   readonly currency: string;
-  readonly status?: string;
+  readonly status?: StockStatus;
+  readonly securityType?: string;
+  readonly koreanMarketDetail?: KrMarketDetail | null;
 }
 
 export interface PriceQuote {

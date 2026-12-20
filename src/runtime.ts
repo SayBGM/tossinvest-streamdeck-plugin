@@ -2,6 +2,7 @@ import type { Action } from "@elgato/streamdeck";
 import type {
   GlobalSettingsV1,
   Market,
+  PriceQuote,
   QuoteActionSettingsV1,
   QuoteView,
   Signal,
@@ -14,26 +15,24 @@ import {
 } from "./settings.js";
 import { renderQuoteCard, svgToDataUri } from "./renderer/card.js";
 import { RenderScheduler } from "./renderer/scheduler.js";
-import { AuthSession } from "./toss/auth-session.js";
+import { AuthSession, type TokenSnapshot } from "./toss/auth-session.js";
 import { TossError, safeMessageForError } from "./toss/errors.js";
-import {
-  TossRestClient,
-  selectReferencePrice,
-} from "./toss/rest-client.js";
+import { TossRestClient } from "./toss/rest-client.js";
 import { TossWebSocket } from "./toss/websocket.js";
 import { isPriceText } from "./toss/response-validation.js";
-import { safeErrorMessage, safeSerialize } from "./core/safe-log.js";
+import { safeSerialize } from "./core/safe-log.js";
 import { detectSignal, type SignalInput } from "./signals/detector.js";
-import { movingAverage, signalSessionKey } from "./signals/indicators.js";
+import { signalSessionKey } from "./signals/indicators.js";
 import {
   acceptsPriceUpdate,
+  applyDailyHistory,
   beginQuoteSession,
   createQuoteState,
+  clearQuoteSession,
   isQuoteSessionContextCurrent,
-  mergeQuoteHighLow,
+  mergeLatestPrice,
   numberOrUndefined,
   sessionDateFor,
-  timestampMillis,
   type QuoteState,
 } from "./runtime/quote-state.js";
 import { chunkSymbols, RefreshCoordinator } from "./runtime/refresh-coordinator.js";
@@ -42,6 +41,7 @@ import { planSubscriptions } from "./runtime/subscription-plan.js";
 export interface ActionPort {
   readonly id: string;
   setImage(image: string): Promise<void>;
+  setSettings?(settings: QuoteActionSettingsV1): Promise<void>;
   showAlert?(): Promise<void>;
 }
 
@@ -55,6 +55,7 @@ export interface PiSender {
   (actionId: string, message: unknown): Promise<void>;
 }
 
+const HISTORY_TTL_MS = 5 * 60_000;
 const ACTION_UUID = "com.saybgm.tossinvest.quote";
 const SUBSCRIPTION_LIMIT_MESSAGE =
   "실시간 구독 한도 100종목 초과 · 시세를 주기적으로 조회합니다. 다른 종목 키를 제거하면 자동 복구됩니다.";
@@ -70,6 +71,7 @@ export class QuoteRuntime {
   private readonly quotes = new Map<string, QuoteState>();
   private readonly piSender?: PiSender;
   private readonly openUrlImpl?: (url: string) => Promise<void>;
+  private periodicDelay = 0;
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private destroyed = false;
   private readonly refreshes = new RefreshCoordinator();
@@ -89,7 +91,10 @@ export class QuoteRuntime {
     } = {},
   ) {
     this.globalSettings = migrateGlobalSettings(options.settings);
-    this.auth = new AuthSession(this.globalSettings, { fetch: options.fetch });
+    this.auth = new AuthSession(this.globalSettings, {
+      fetch: options.fetch,
+      onTokenIssued: (token) => this.socket?.notifyTokenIssued(token),
+    });
     this.rest = new TossRestClient(this.auth, { fetch: options.fetch });
     this.piSender = options.piSender;
     this.openUrlImpl = options.openUrl;
@@ -98,8 +103,19 @@ export class QuoteRuntime {
       WebSocketImpl: options.WebSocketImpl,
       onTick: (tick) => this.handleTick(tick),
       onState: (state, detail) => {
-        if (state === "connected" || state === "backoff") void this.renderAll();
+        if (state === "idle" || state === "connected" || state === "backoff") {
+          this.schedulePeriodicRefresh();
+          void this.renderAll();
+          if (state === "connected" && this.hasRecoverableStaleQuote()) {
+            void this.refreshAll();
+          }
+        }
         void this.sendPush({ type: "connection", state, detail });
+      },
+      onSubscriptions: () => {
+        // Remove rejected symbols and let overflow keys use the freed slots.
+        this.reconcileSubscriptions();
+        void this.renderAll();
       },
       onRejected: (target, reason) => {
         const match = /^trade:(?:kr|us):(.+)$/.exec(target);
@@ -118,7 +134,6 @@ export class QuoteRuntime {
               ? "종목을 찾을 수 없습니다."
               : "구독할 수 없는 종목입니다.";
           }
-          void this.renderSymbol(symbol);
         }
       },
     });
@@ -134,11 +149,14 @@ export class QuoteRuntime {
 
   async updateGlobalSettings(
     raw: unknown,
-    options: { readonly deferRefresh?: boolean } = {},
+    options: {
+      readonly deferRefresh?: boolean;
+      readonly token?: TokenSnapshot;
+    } = {},
   ): Promise<void> {
     const next = migrateGlobalSettings(raw);
     const previousMode = this.globalSettings.renderMode;
-    const changed = this.auth.updateSettings(next);
+    const changed = this.auth.updateSettings(next, options.token);
     this.globalSettings = next;
     if (previousMode !== next.renderMode) {
       const interval = next.renderMode === "economy" ? 1_000 : 100;
@@ -153,10 +171,13 @@ export class QuoteRuntime {
     }
     if (changed) {
       this.refreshEpoch += 1;
-      this.socket.restart();
+      // Adopting a token already notifies the connected socket. A pending
+      // backoff or a settings change without a token needs an explicit restart.
+      if (!options.token || this.socket.currentState === "backoff") this.socket.restart();
       for (const quote of this.quotes.values()) {
         quote.status = "connecting";
         quote.message = undefined;
+        quote.subscriptionRejected = false;
       }
       if (options.deferRefresh) {
         void this.refreshAll().catch(() => {
@@ -238,12 +259,21 @@ export class QuoteRuntime {
       }
     } else if (binding.settings.keyBehavior === "toggle-view") {
       const current = binding.settings.viewMode || "chart";
-      binding.settings.viewMode = current === "chart" ? "detail" : "chart";
+      const nextSettings: QuoteActionSettingsV1 = {
+        ...binding.settings,
+        viewMode: current === "chart" ? "detail" : "chart",
+      };
+      binding.settings = nextSettings;
+      try {
+        await action.setSettings?.(nextSettings);
+      } catch {
+        /* ignore host persistence failure */
+      }
       await this.renderAction(action.id, true);
       await this.sendPush({
         type: "settings-updated",
         actionId: action.id,
-        settings: binding.settings,
+        settings: nextSettings,
       });
     } else if (binding.settings.keyBehavior === "refresh") {
       const quote = this.quotes.get(binding.settings.symbol);
@@ -403,9 +433,17 @@ export class QuoteRuntime {
     for (const symbol of symbols) this.ensureQuote(symbol);
     try {
       const batches = chunkSymbols(symbols);
+      const notFound = new Set<string>();
+      const priceSymbols = symbols.filter(
+        (symbol) => this.quotes.get(symbol)?.info?.status !== "DELISTED",
+      );
       const [infoBatches, priceBatches] = await Promise.all([
         Promise.all(batches.map((batch) => this.rest.getStocks(batch))),
-        Promise.all(batches.map((batch) => this.rest.getPrices(batch))),
+        Promise.all(
+          chunkSymbols(priceSymbols).map((batch) =>
+            this.fetchPricesResilient(batch, notFound),
+          ),
+        ),
       ]);
       const infos = infoBatches.flat();
       const prices = priceBatches.flat();
@@ -421,8 +459,8 @@ export class QuoteRuntime {
         const quote = this.ensureQuote(symbol);
         if (!quote) continue;
         const info = infosBySymbol.get(symbol.toUpperCase());
-        const price = pricesBySymbol.get(symbol.toUpperCase());
-        if (!info || !price) {
+        if (!info) {
+          quote.info = undefined;
           if (quote.lastPrice) {
             quote.status = "stale";
             quote.message = "시세가 지연되었습니다.";
@@ -432,48 +470,77 @@ export class QuoteRuntime {
           }
           continue;
         }
+        if (info.status === "DELISTED") {
+          if (quote.info?.status !== "DELISTED") {
+            clearQuoteSession(quote);
+            quote.lastPrice = undefined;
+            quote.timestamp = undefined;
+            quote.subscriptionRejected = false;
+          }
+          quote.info = info;
+          quote.status = "invalid-symbol";
+          quote.message = "상장폐지된 종목입니다.";
+          continue;
+        }
+        let market: Market;
+        try {
+          market = this.rest.marketFor(info);
+        } catch {
+          quote.info = info;
+          quote.status = "invalid-symbol";
+          quote.message = "지원하지 않는 시장의 종목입니다.";
+          continue;
+        }
+        if (quote.market !== market || quote.refreshing) quote.subscriptionRejected = false;
+        quote.market = market;
+        quote.info = info;
+        const price = pricesBySymbol.get(symbol);
+        if (!price) {
+          if (info.status === "SCHEDULED") {
+            quote.status = "no-data";
+            quote.message = "상장 예정 종목입니다.";
+          } else if (notFound.has(symbol)) {
+            // An explicit stock-not-found differs from an empty price row:
+            // the latter can still receive its first live trade.
+            quote.info = undefined;
+            quote.status = quote.lastPrice ? "stale" : "invalid-symbol";
+            quote.message = "종목을 찾을 수 없습니다.";
+          } else {
+            quote.status = quote.lastPrice ? "stale" : "no-data";
+            quote.message = "현재가를 기다리고 있습니다.";
+          }
+          continue;
+        }
         if (info.currency !== price.currency) {
           quote.status = quote.lastPrice ? "stale" : "invalid-symbol";
           quote.message = CURRENCY_MISMATCH_MESSAGE;
           continue;
         }
-        quote.info = info;
-        const market: Market =
-          info.market === "US" || info.currency === "USD" ? "US" : "KR";
-        quote.market = market;
         const acceptsPrice = acceptsPriceUpdate(
           quote.timestamp,
           price.timestamp,
           "rest",
         );
-        const currentTimestamp = timestampMillis(quote.timestamp);
-        const priceTimestamp = timestampMillis(price.timestamp);
-        const sameTimestamp = currentTimestamp !== undefined &&
-          currentTimestamp === priceTimestamp;
         const priceSessionDate = sessionDateFor(price.timestamp, market);
         if (acceptsPrice && priceSessionDate) {
           beginQuoteSession(quote, priceSessionDate, price.lastPrice);
         }
         if (acceptsPrice) {
-          quote.lastPrice = price.lastPrice;
-          quote.timestamp = price.timestamp;
+          mergeLatestPrice(quote, price.lastPrice, price.timestamp);
         }
-        // A credential change may yield the same REST snapshot as the last
-        // live tick. It is still a valid confirmation that the quote can be
-        // shown again, but it must not turn a rejected subscription into live.
-        if (acceptsPrice || sameTimestamp) {
-          if (quote.subscriptionCapped) {
-            quote.status = quote.lastPrice ? "stale" : "no-data";
-            quote.message = SUBSCRIPTION_LIMIT_MESSAGE;
-          } else if (quote.subscriptionRejected) {
-            quote.status = quote.lastPrice ? "stale" : "invalid-symbol";
-            quote.message = quote.lastPrice
-              ? "실시간 구독을 할 수 없어 REST 시세를 표시합니다."
-              : "구독할 수 없는 종목입니다.";
-          } else {
-            quote.status = "ready";
-            quote.message = undefined;
-          }
+        // A valid REST snapshot confirms connectivity even if a live tick has a
+        // newer timestamp, while keeping the newer tick's price intact.
+        if (quote.subscriptionCapped) {
+          quote.status = quote.lastPrice ? "stale" : "no-data";
+          quote.message = SUBSCRIPTION_LIMIT_MESSAGE;
+        } else if (quote.subscriptionRejected) {
+          quote.status = quote.lastPrice ? "stale" : "invalid-symbol";
+          quote.message = quote.lastPrice
+            ? "실시간 구독을 할 수 없어 REST 시세를 표시합니다."
+            : "구독할 수 없는 종목입니다.";
+        } else {
+          quote.status = "ready";
+          quote.message = undefined;
         }
         contexts.push({ symbol, quote, market });
       }
@@ -490,107 +557,44 @@ export class QuoteRuntime {
         // is restored for it.
         if (quote.subscriptionCapped) continue;
         if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
-        const contextTimestamp = quote.timestamp;
-        const contextSessionDate = sessionDateFor(contextTimestamp, market);
+        const contextSessionDate = sessionDateFor(quote.timestamp, market);
         const contextSessionVersion = quote.sessionVersion;
-        try {
-          const candles = await this.rest.getCandles(symbol, 130);
-          if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
-          if (!isQuoteSessionContextCurrent(
-            quote,
-            market,
-            contextSessionDate,
-            contextSessionVersion,
-          )) continue;
-          quote.candles = candles;
-          quote.referencePrice = selectReferencePrice(
-            candles,
-            quote.timestamp,
-            market,
-          );
-
-          const chronological = [...candles].sort((a, b) =>
-            a.timestamp.localeCompare(b.timestamp),
-          );
-          // Sparkline mirrors prior behaviour: only the most recent 10
-          // chronological candles are used, even though we now fetch a much
-          // deeper history (130) to support the 120-day moving average.
-          const recent = chronological.slice(-10);
-          const sparkline = recent
-            .map((c) => Number(c.closePrice))
-            .filter((val) => Number.isFinite(val));
-          if (quote.lastPrice && Number.isFinite(Number(quote.lastPrice))) {
-            if (sparkline.length > 0) {
-              sparkline[sparkline.length - 1] = Number(quote.lastPrice);
-            } else {
-              sparkline.push(Number(quote.lastPrice));
-            }
+        const stillCurrent = () => isQuoteSessionContextCurrent(
+          quote, market, contextSessionDate, contextSessionVersion,
+        );
+        const age = quote.historyLoadedAt === undefined ? HISTORY_TTL_MS : Date.now() - quote.historyLoadedAt;
+        // Batch polls still update the price and range. Manual and new-session
+        // requests bypass this cache, as do missing or damaged histories.
+        if (symbolsOverride || age < 0 || age >= HISTORY_TTL_MS || quote.sessionDate !== contextSessionDate) {
+          try {
+            const candles = await this.rest.getCandles(symbol, 130);
+            if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
+            if (!stillCurrent()) continue;
+            applyDailyHistory(quote, candles, market, contextSessionDate);
+          } catch {
+            if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
+            if (!stillCurrent()) continue;
+            quote.historyLoadedAt = undefined;
+            quote.referencePrice = undefined;
+            quote.sparkline = undefined;
+            quote.movingAverages = undefined;
           }
-          quote.sparkline = sparkline;
-
-          const latestCandle = chronological[chronological.length - 1];
-          if (
-            latestCandle &&
-            sessionDateFor(latestCandle.timestamp, market) === contextSessionDate
-          ) {
-            mergeQuoteHighLow(quote, latestCandle.highPrice, latestCandle.lowPrice);
-          }
-          const latestPrice = numberOrUndefined(quote.lastPrice);
-          if (latestPrice !== undefined) {
-            mergeQuoteHighLow(quote, quote.lastPrice, quote.lastPrice);
-          }
-
-          quote.movingAverages = ([20, 60, 120] as const)
-            .map((period) => ({
-              period,
-              value: movingAverage(candles, period, quote.timestamp, market),
-            }))
-            .filter(
-              (entry): entry is { period: 20 | 60 | 120; value: number } =>
-                entry.value !== undefined,
-            );
-          if (contextSessionDate) {
-            quote.sessionDate = contextSessionDate;
-            quote.pendingSessionDate = undefined;
-          }
-        } catch {
-          if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
-          if (!isQuoteSessionContextCurrent(
-            quote,
-            market,
-            contextSessionDate,
-            contextSessionVersion,
-          )) continue;
-          quote.referencePrice = undefined;
-          quote.sparkline = undefined;
-          quote.movingAverages = undefined;
         }
 
-        if (market === "KR" && contextSessionDate) {
-          const today = contextSessionDate;
-          if (quote.priceLimit?.date !== today) {
-            try {
-              const limit = await this.rest.getPriceLimit(symbol);
-              if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
-              if (!isQuoteSessionContextCurrent(
-                quote,
-                market,
-                contextSessionDate,
-                contextSessionVersion,
-              )) continue;
+        if (market === "KR" && contextSessionDate && quote.priceLimit?.date !== contextSessionDate) {
+          try {
+            const limit = await this.rest.getPriceLimit(symbol);
+            if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
+            if (!stillCurrent()) continue;
+            if (limit.currency === "KRW" && sessionDateFor(limit.timestamp, market) === contextSessionDate) {
               quote.priceLimit = {
-                upper: limit.upperLimitPrice !== undefined
-                  ? Number(limit.upperLimitPrice)
-                  : undefined,
-                lower: limit.lowerLimitPrice !== undefined
-                  ? Number(limit.lowerLimitPrice)
-                  : undefined,
-                date: today,
+                upper: numberOrUndefined(limit.upperLimitPrice),
+                lower: numberOrUndefined(limit.lowerLimitPrice),
+                date: contextSessionDate,
               };
-            } catch {
-              // Price limit is best-effort; leave it undefined and keep the
-              // rest of the refresh (price/candles) intact on failure.
             }
+          } catch {
+            // Missing limits do not invalidate prices or moving averages.
           }
         }
 
@@ -612,6 +616,30 @@ export class QuoteRuntime {
         }
       }
       await this.renderAll();
+    }
+  }
+
+  private async fetchPricesResilient(
+    batch: readonly string[],
+    notFound: Set<string>,
+  ): Promise<PriceQuote[]> {
+    if (batch.length === 0) return [];
+    try {
+      return await this.rest.getPrices(batch);
+    } catch (error) {
+      if (!(error instanceof TossError) || error.code !== "INVALID_SYMBOL") {
+        throw error;
+      }
+      if (batch.length === 1) {
+        notFound.add(batch[0]!);
+        return [];
+      }
+      const mid = Math.ceil(batch.length / 2);
+      const [left, right] = await Promise.all([
+        this.fetchPricesResilient(batch.slice(0, mid), notFound),
+        this.fetchPricesResilient(batch.slice(mid), notFound),
+      ]);
+      return [...left, ...right];
     }
   }
 
@@ -648,7 +676,7 @@ export class QuoteRuntime {
     );
     for (const symbol of activeSymbols) {
       const quote = this.quotes.get(symbol);
-      if (!quote?.info) continue;
+      if (!quote) continue;
       const capped = plan.cappedSymbols.has(symbol);
       if (quote.subscriptionCapped === capped) continue;
       quote.subscriptionCapped = capped;
@@ -669,7 +697,7 @@ export class QuoteRuntime {
     if (!quote) return;
     // A late frame from a just-replaced declaration must not make an overflow
     // key look live again after the planner moved it to REST fallback.
-    if (quote.subscriptionCapped) return;
+    if (quote.subscriptionCapped || quote.subscriptionRejected || quote.info?.status === "DELISTED") return;
     if (quote.market && quote.market !== tick.market) return;
     if (!isPriceText(tick.price)) return;
     if (quote.info?.currency && quote.info.currency !== tick.currency) {
@@ -685,21 +713,11 @@ export class QuoteRuntime {
     if (isNewSession) {
       void this.refreshSymbol(quote.symbol).catch(() => undefined);
     }
-    quote.lastPrice = tick.price;
-    quote.timestamp = tick.timestamp;
+    mergeLatestPrice(quote, tick.price, tick.timestamp);
     quote.status = "ready";
     quote.message = undefined;
     quote.subscriptionRejected = false;
     quote.subscriptionCapped = false;
-    const priceNum = Number(tick.price);
-    if (Number.isFinite(priceNum)) mergeQuoteHighLow(quote, tick.price, tick.price);
-    if (quote.sparkline && quote.sparkline.length > 0) {
-      if (Number.isFinite(priceNum)) {
-        const updated = [...quote.sparkline];
-        updated[updated.length - 1] = priceNum;
-        quote.sparkline = updated;
-      }
-    }
     this.evaluateSignals(quote);
     void this.renderSymbol(tick.symbol.toUpperCase());
   }
@@ -851,18 +869,37 @@ export class QuoteRuntime {
       showCurrencySymbol: settings.showCurrencySymbol,
       sparkline: quote?.sparkline,
       refreshing: quote?.refreshing,
-      live: this.socket.currentState === "connected" && !quote?.subscriptionRejected && !capped,
+      live: this.socket.isSubscribed(settings.symbol) && !quote?.subscriptionRejected && !capped,
       signal: capped ? undefined : quote?.activeSignal?.signal,
     };
+  }
+
+  private hasRecoverableStaleQuote(): boolean {
+    for (const binding of this.bindings.values()) {
+      const quote = this.quotes.get(binding.settings.symbol);
+      if (
+        quote?.status === "stale" &&
+        !quote.subscriptionCapped &&
+        !quote.subscriptionRejected
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private schedulePeriodicRefresh(): void {
     if (this.destroyed) return;
     const delay = this.socket.currentState === "connected" ? 60_000 : 10_000;
+    // Repeated backoffs must not postpone REST fallback. A state transition
+    // during an in-flight poll may already have armed the next timer.
+    if (this.refreshTimer && this.periodicDelay === delay) return;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.periodicDelay = delay;
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = undefined;
       void this.refreshAll().finally(() => this.schedulePeriodicRefresh());
-    }, delay);
+    }, this.periodicDelay);
   }
 
   private async openUrl(url: string): Promise<void> {

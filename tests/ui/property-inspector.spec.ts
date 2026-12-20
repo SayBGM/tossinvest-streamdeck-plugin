@@ -216,6 +216,10 @@ test("IP 허용 오류에서만 토스증권 홈페이지 링크를 표시한다
   await expect(link).toBeVisible();
   await expect(link).toHaveAttribute("href", "https://www.tossinvest.com/");
   await expect(link).toHaveAttribute("target", "_blank");
+  await link.click();
+  expect((await sentMessages(page)).filter((message) => message.event === "openUrl")).toEqual([
+    { event: "openUrl", payload: { url: "https://www.tossinvest.com/" } },
+  ]);
 });
 
 test("잘못된 종목은 기존 확정 설정을 보존하고 성공한 최신 종목만 저장한다", async ({ page }) => {

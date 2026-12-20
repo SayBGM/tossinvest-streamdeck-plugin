@@ -8,6 +8,7 @@ export interface SubscriptionBinding {
 
 export interface SubscriptionQuote {
   readonly info?: StockInfo;
+  readonly subscriptionRejected?: boolean;
 }
 
 export interface SubscriptionPlan {
@@ -32,8 +33,16 @@ export function planSubscriptions(
   for (const binding of bindings) {
     const symbol = binding.settings.symbol;
     if (!symbol || seen.has(symbol)) continue;
-    const info = quotes.get(symbol)?.info;
-    if (!info || info.symbol.toUpperCase() !== symbol.toUpperCase()) continue;
+    const quote = quotes.get(symbol);
+    const info = quote?.info;
+    if (
+      !info ||
+      info.symbol.toUpperCase() !== symbol.toUpperCase() ||
+      info.status === "DELISTED" ||
+      quote?.subscriptionRejected === true
+    ) {
+      continue;
+    }
     let market: Market;
     try {
       market = marketFor(info);
@@ -41,7 +50,7 @@ export function planSubscriptions(
       continue;
     }
     seen.add(symbol);
-    if (entries.length < maxSymbols) entries.push([symbol, market]);
+    if (entries.length < maxSymbols) entries.push([info.symbol.toUpperCase(), market]);
     else cappedSymbols.add(symbol);
   }
   return { entries, cappedSymbols };

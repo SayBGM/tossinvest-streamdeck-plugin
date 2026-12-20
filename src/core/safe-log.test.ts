@@ -9,4 +9,13 @@ describe("safe logging", () => {
     expect(output).not.toContain("token-value");
     expect(output).toContain("[REDACTED]");
   });
+
+  it("redacts tsck_ and tscs_ prefixed tokens in free text", () => {
+    const output = safeSerialize({
+      message: "failed for tsck_live_example12345 and tscs_live_secret67890",
+    });
+    expect(output).not.toContain("tsck_live_example12345");
+    expect(output).not.toContain("tscs_live_secret67890");
+    expect(output).toContain("[REDACTED]");
+  });
 });

@@ -1,4 +1,5 @@
 import type { GlobalSettingsV1 } from "./types.js";
+import type { TokenSnapshot } from "./toss/auth-session.js";
 import { migrateGlobalSettings } from "./settings.js";
 
 export interface GlobalSettingsInput {
@@ -12,7 +13,13 @@ export type DisplaySettingsInput = Pick<GlobalSettingsInput, "renderMode" | "sig
 
 export interface GlobalSettingsRuntime {
   readonly settings: GlobalSettingsV1;
-  updateGlobalSettings(settings: GlobalSettingsV1): Promise<void>;
+  updateGlobalSettings(
+    settings: GlobalSettingsV1,
+    options?: {
+      readonly deferRefresh?: boolean;
+      readonly token?: TokenSnapshot;
+    },
+  ): Promise<void>;
   publicGlobalSettings(): GlobalSettingsV1;
 }
 
@@ -48,15 +55,20 @@ export async function saveValidatedGlobalSettings(
   runtime: GlobalSettingsRuntime,
   input: GlobalSettingsInput,
   options: {
-    readonly validate: (candidate: GlobalSettingsV1) => Promise<void>;
+    readonly validate: (candidate: GlobalSettingsV1) => Promise<TokenSnapshot | void>;
     readonly persist: (settings: GlobalSettingsV1) => Promise<void>;
-    readonly apply?: (settings: GlobalSettingsV1) => Promise<void>;
+    readonly apply?: (settings: GlobalSettingsV1, token?: TokenSnapshot) => Promise<void>;
   },
 ): Promise<GlobalSettingsV1> {
   const candidate = candidateGlobalSettings(runtime.settings, input);
-  await options.validate(candidate);
+  const tokenSnapshot = (await options.validate(candidate)) ?? undefined;
   await options.persist(candidate);
-  await (options.apply?.(candidate) ?? runtime.updateGlobalSettings(candidate));
+  await (options.apply
+    ? options.apply(candidate, tokenSnapshot)
+    : runtime.updateGlobalSettings(
+        candidate,
+        tokenSnapshot ? { token: tokenSnapshot } : undefined,
+      ));
   return runtime.publicGlobalSettings();
 }
 

@@ -7,18 +7,26 @@ interface TokenResponse {
   expires_in?: unknown;
 }
 
+export interface TokenSnapshot {
+  readonly accessToken: string;
+  readonly expiresAt: number;
+}
+
 export interface AuthSessionOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly baseUrl?: string;
   readonly now?: () => number;
+  readonly onTokenIssued?: (accessToken: string) => void;
 }
 
 export class AuthSession {
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly baseUrl: string;
   private readonly now: () => number;
+  private readonly onTokenIssued?: (accessToken: string) => void;
   private settings: GlobalSettingsV1;
   private accessToken?: string;
+  private renewAt = 0;
   private expiresAt = 0;
   private issuance?: Promise<string>;
   private generation = 0;
@@ -28,37 +36,54 @@ export class AuthSession {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.baseUrl = options.baseUrl ?? "https://openapi.tossinvest.com";
     this.now = options.now ?? Date.now;
+    this.onTokenIssued = options.onTokenIssued;
   }
 
-  updateSettings(settings: GlobalSettingsV1): boolean {
-    const changed = settings.clientId !== this.settings.clientId ||
+  updateSettings(
+    settings: GlobalSettingsV1,
+    adoptedToken?: TokenSnapshot,
+  ): boolean {
+    const credentialsChanged = settings.clientId !== this.settings.clientId ||
       settings.clientSecret !== this.settings.clientSecret;
     this.settings = settings;
-    if (changed) this.invalidate();
-    return changed;
+    if (adoptedToken && adoptedToken.expiresAt > this.now()) {
+      const tokenChanged = this.accessToken !== adoptedToken.accessToken;
+      this.generation += 1;
+      this.issuance = undefined;
+      this.cacheToken(adoptedToken);
+      if (tokenChanged) this.onTokenIssued?.(adoptedToken.accessToken);
+      return credentialsChanged || tokenChanged;
+    }
+    if (credentialsChanged) this.invalidate();
+    return credentialsChanged;
   }
 
   isConfigured(): boolean {
     return credentialsConfigured(this.settings);
   }
 
-  invalidate(): void {
+  invalidate(failedToken?: string): void {
+    // Late 401s from parallel REST groups or an old socket must not discard
+    // a newer token or cancel its in-flight issuance.
+    if (failedToken !== undefined && (this.accessToken !== failedToken || this.issuance)) return;
     this.generation += 1;
     this.accessToken = undefined;
+    this.renewAt = 0;
     this.expiresAt = 0;
     this.issuance = undefined;
   }
 
-  async test(): Promise<void> {
+  async test(): Promise<TokenSnapshot> {
     this.invalidate();
-    await this.getToken();
+    const accessToken = await this.getToken();
+    return { accessToken, expiresAt: this.expiresAt };
   }
 
   async getToken(): Promise<string> {
     if (!this.isConfigured()) {
       throw new TossError("AUTH_REQUIRED", "Credentials are not configured", false);
     }
-    if (this.accessToken && this.expiresAt - this.now() > 5 * 60_000) {
+    if (this.accessToken && this.renewAt > this.now()) {
       return this.accessToken;
     }
     if (this.issuance) return this.issuance;
@@ -68,6 +93,13 @@ export class AuthSession {
     });
     this.issuance = operation;
     return operation;
+  }
+
+  private cacheToken(token: TokenSnapshot): void {
+    const remainingMs = token.expiresAt - this.now();
+    this.accessToken = token.accessToken;
+    this.expiresAt = token.expiresAt;
+    this.renewAt = token.expiresAt - Math.min(300_000, remainingMs / 10);
   }
 
   private async issue(generation: number): Promise<string> {
@@ -84,14 +116,30 @@ export class AuthSession {
         body,
         signal: AbortSignal.timeout(15_000),
       });
-    } catch (error) {
-      throw new TossError("NETWORK", error instanceof Error ? error.message : "Network error", true);
+    } catch {
+      throw new TossError("NETWORK", "Network error", true);
     }
 
+    if (response.status === 400) {
+      throw new TossError("INVALID_CREDENTIALS", "Client authentication request is invalid", false);
+    }
     if (response.status === 401) {
       throw new TossError("INVALID_CREDENTIALS", "Client authentication failed", false);
     }
     if (response.status === 403) {
+      let details: { error?: unknown } = {};
+      try {
+        details = (await response.json()) as { error?: unknown };
+      } catch {
+        /* ignored */
+      }
+      if (
+        typeof details?.error === "object" &&
+        details.error !== null &&
+        (details.error as { code?: unknown }).code === "edge-blocked"
+      ) {
+        throw new TossError("INVALID_CREDENTIALS", "Client authentication failed", false);
+      }
       throw new TossError("IP_NOT_ALLOWED", "IP address is not allowed", false);
     }
     if (response.status === 429) {
@@ -101,18 +149,17 @@ export class AuthSession {
       throw new TossError("API", `Token request failed (${response.status})`, response.status >= 500);
     }
 
-    const payload = await response.json() as TokenResponse;
-    if (typeof payload.access_token !== "string" || payload.access_token.length === 0) {
+    const payload: TokenResponse | null = await response.json().catch(() => null);
+    if (typeof payload?.access_token !== "string" || !payload.access_token.trim() ||
+        typeof payload.expires_in !== "number" || !Number.isSafeInteger(payload.expires_in) || payload.expires_in <= 0) {
       throw new TossError("API", "Token response is invalid", true);
     }
-    const expiresIn = typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in)
-      ? payload.expires_in
-      : 86_400;
+    const lifetimeMs = payload.expires_in * 1_000;
     if (generation !== this.generation) {
       throw new TossError("AUTH_REQUIRED", "Credentials changed during authentication", true);
     }
-    this.accessToken = payload.access_token;
-    this.expiresAt = this.now() + Math.max(60, expiresIn) * 1_000;
+    this.cacheToken({ accessToken: payload.access_token, expiresAt: this.now() + lifetimeMs });
+    this.onTokenIssued?.(payload.access_token);
     return payload.access_token;
   }
 }

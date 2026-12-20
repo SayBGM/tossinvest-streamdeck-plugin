@@ -42,6 +42,64 @@ describe("Toss REST response validation", () => {
     ).toEqual([{ symbol: "005930", timestamp, lastPrice: "72000", currency: "KRW" }]);
   });
 
+  it("parses full OpenAPI 1.2.32 StockInfo rows including securityType, status, and koreanMarketDetail", () => {
+    const krRow = {
+      symbol: "005930",
+      name: "삼성전자",
+      englishName: "SamsungElec",
+      isinCode: "KR7005930003",
+      market: "KOSPI",
+      securityType: "STOCK",
+      isCommonShare: true,
+      status: "ACTIVE",
+      currency: "KRW",
+      sharesOutstanding: "5919637922",
+      koreanMarketDetail: {
+        liquidationTrading: false,
+        nxtSupported: true,
+        krxTradingSuspended: false,
+        nxtTradingSuspended: false,
+      },
+    };
+    const usRow = {
+      symbol: "AAPL",
+      name: "애플",
+      englishName: "APPLE INC",
+      market: "NASDAQ",
+      securityType: "STOCK",
+      status: "ACTIVE",
+      currency: "USD",
+      koreanMarketDetail: null,
+    };
+    expect(parseStocksResponse({ result: [krRow, usRow] }, ["005930", "AAPL"])).toEqual([
+      {
+        symbol: "005930",
+        name: "삼성전자",
+        englishName: "SamsungElec",
+        market: "KOSPI",
+        securityType: "STOCK",
+        status: "ACTIVE",
+        currency: "KRW",
+        koreanMarketDetail: {
+          liquidationTrading: false,
+          nxtSupported: true,
+          krxTradingSuspended: false,
+          nxtTradingSuspended: false,
+        },
+      },
+      {
+        symbol: "AAPL",
+        name: "애플",
+        englishName: "APPLE INC",
+        market: "NASDAQ",
+        securityType: "STOCK",
+        status: "ACTIVE",
+        currency: "USD",
+        koreanMarketDetail: null,
+      },
+    ]);
+  });
+
   it.each(["", "NaN", "Infinity", "-1", "1e3", "1."].map((value) => [value]))(
     "rejects invalid price %s while retaining zero",
     (value) => {

@@ -10,7 +10,9 @@ import {
   type SignalInput,
   type SignalMemory,
 } from "../signals/detector.js";
-import { marketDate } from "../toss/rest-client.js";
+import { averageClose } from "../signals/indicators.js";
+import { TossError } from "../toss/errors.js";
+import { completedDailyCandles, marketDate } from "../toss/rest-client.js";
 
 /** Mutable data owned by one validated quote symbol. */
 export interface QuoteState {
@@ -20,7 +22,7 @@ export interface QuoteState {
   referencePrice?: string;
   highPrice?: string;
   lowPrice?: string;
-  candles?: Candle[];
+  historyLoadedAt?: number;
   sparkline?: number[];
   timestamp?: string | null;
   status: QuoteView["status"];
@@ -90,13 +92,20 @@ export function beginQuoteSession(
   if (quote.sessionDate === sessionDate || quote.pendingSessionDate === sessionDate) {
     return false;
   }
-  quote.sessionDate = undefined;
+  clearQuoteSession(quote);
   quote.pendingSessionDate = sessionDate;
+  if (initialPrice !== undefined) mergeQuoteHighLow(quote, initialPrice, initialPrice);
+  return true;
+}
+
+export function clearQuoteSession(quote: QuoteState): void {
+  quote.sessionDate = undefined;
+  quote.pendingSessionDate = undefined;
   quote.sessionVersion = (quote.sessionVersion ?? 0) + 1;
   quote.referencePrice = undefined;
   quote.priceLimit = undefined;
   quote.movingAverages = undefined;
-  quote.candles = undefined;
+  quote.historyLoadedAt = undefined;
   quote.sparkline = undefined;
   quote.highPrice = undefined;
   quote.lowPrice = undefined;
@@ -104,8 +113,6 @@ export function beginQuoteSession(
     clearTimeout(quote.activeSignal.timer);
     quote.activeSignal = undefined;
   }
-  if (initialPrice !== undefined) mergeQuoteHighLow(quote, initialPrice, initialPrice);
-  return true;
 }
 
 export function isQuoteSessionContextCurrent(
@@ -114,7 +121,7 @@ export function isQuoteSessionContextCurrent(
   sessionDate: string | undefined,
   sessionVersion: number | undefined,
 ): boolean {
-  if (!sessionDate || quote.sessionVersion !== sessionVersion) return false;
+  if (quote.sessionVersion !== sessionVersion) return false;
   const currentDate = quote.pendingSessionDate ?? quote.sessionDate ??
     sessionDateFor(quote.timestamp, market);
   return currentDate === sessionDate;
@@ -135,4 +142,43 @@ export function mergeQuoteHighLow(
     const currentLow = numberOrUndefined(quote.lowPrice);
     if (currentLow === undefined || lowNumber < currentLow) quote.lowPrice = low;
   }
+}
+
+/** Apply the same range and chart rules to REST fallback and live trades. */
+export function mergeLatestPrice(quote: QuoteState, price: string, timestamp: string | null): void {
+  quote.lastPrice = price;
+  quote.timestamp = timestamp;
+  if (timestamp) mergeQuoteHighLow(quote, price, price);
+  if (quote.sparkline?.length) {
+    quote.sparkline = [...quote.sparkline.slice(0, -1), Number(price)];
+  }
+}
+
+export function applyDailyHistory(
+  quote: QuoteState,
+  candles: readonly Candle[],
+  market: Market,
+  sessionDate: string | undefined,
+): void {
+  if (candles.some((c) => c.currency && c.currency !== quote.info?.currency)) {
+    throw new TossError("API", "Unexpected candle currency", true);
+  }
+  const sorted = completedDailyCandles(candles, quote.timestamp, market);
+  // With no trade time, the most recent daily bar stands in for the current
+  // price point. Do not assign a session or arm signals until a trade arrives.
+  const completed = sessionDate ? sorted : sorted.slice(1);
+  quote.referencePrice = completed[0]?.closePrice;
+  // Before a US regular-session candle exists, preserve the previous close
+  // and reserve a separate point for the current day-market price.
+  quote.sparkline = completed.slice(0, 9).reverse().map((c) => Number(c.closePrice));
+  if (quote.lastPrice) quote.sparkline.push(Number(quote.lastPrice));
+  const current = sessionDate && candles.find((c) => sessionDateFor(c.timestamp, market) === sessionDate);
+  if (current) mergeQuoteHighLow(quote, current.highPrice, current.lowPrice);
+  quote.movingAverages = ([20, 60, 120] as const).flatMap((period) => {
+    const value = averageClose(completed, period);
+    return value === undefined ? [] : [{ period, value }];
+  });
+  quote.sessionDate = sessionDate;
+  quote.pendingSessionDate = undefined;
+  quote.historyLoadedAt = completed.length ? Date.now() : undefined;
 }

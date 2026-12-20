@@ -1,5 +1,6 @@
 import type {
   Candle,
+  KrMarketDetail,
   PriceLimit,
   PriceQuote,
   StockInfo,
@@ -47,7 +48,7 @@ export function isPriceText(value: unknown): value is string {
     Number.isFinite(Number(value)) && Number(value) >= 0;
 }
 
-function dateTime(value: unknown): string | undefined {
+export function dateTime(value: unknown): string | undefined {
   if (typeof value !== "string" || value.length === 0) return undefined;
   // The API uses RFC 3339 date-time values with an explicit offset or Z.
   if (!value.includes("T") || !/(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
@@ -81,6 +82,33 @@ function requestedSymbols(symbols: readonly string[]): ReadonlySet<string> {
   return new Set(symbols.map((value) => normalizeSymbol(value)).filter(Boolean));
 }
 
+function parseKrMarketDetail(value: unknown): KrMarketDetail | null | undefined {
+  if (value === null) return null;
+  const source = objectValue(value);
+  if (!source) return undefined;
+  if (
+    typeof source.liquidationTrading !== "boolean" ||
+    typeof source.nxtSupported !== "boolean" ||
+    typeof source.krxTradingSuspended !== "boolean"
+  ) {
+    return undefined;
+  }
+  const nxtSuspended = source.nxtTradingSuspended;
+  if (
+    nxtSuspended !== undefined &&
+    nxtSuspended !== null &&
+    typeof nxtSuspended !== "boolean"
+  ) {
+    return undefined;
+  }
+  return {
+    liquidationTrading: source.liquidationTrading,
+    nxtSupported: source.nxtSupported,
+    krxTradingSuspended: source.krxTradingSuspended,
+    ...(nxtSuspended === undefined ? {} : { nxtTradingSuspended: nxtSuspended }),
+  };
+}
+
 function parseStock(value: unknown): StockInfo | undefined {
   const source = objectValue(value);
   if (!source) return undefined;
@@ -98,6 +126,11 @@ function parseStock(value: unknown): StockInfo | undefined {
     return undefined;
   }
 
+  const koreanMarketDetail =
+    source.koreanMarketDetail === undefined
+      ? undefined
+      : parseKrMarketDetail(source.koreanMarketDetail);
+
   // The plugin consumes only this narrow subset. Other StockInfo fields are
   // allowed to evolve, and are intentionally not required here.
   return {
@@ -109,6 +142,10 @@ function parseStock(value: unknown): StockInfo | undefined {
       ? { englishName: source.englishName }
       : {}),
     ...(typeof source.status === "string" ? { status: source.status } : {}),
+    ...(typeof source.securityType === "string"
+      ? { securityType: source.securityType }
+      : {}),
+    ...(koreanMarketDetail === undefined ? {} : { koreanMarketDetail }),
   };
 }
 

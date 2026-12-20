@@ -126,3 +126,9 @@ function sendToPlugin(payload) {
     }),
   );
 }
+
+function openUrl(url) {
+  if (!websocket || websocket.readyState !== 1 || !url) return false;
+  websocket.send(JSON.stringify({ event: "openUrl", payload: { url: url } }));
+  return true;
+}

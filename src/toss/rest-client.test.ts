@@ -269,4 +269,191 @@ describe("Toss REST client", () => {
     });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
+
+  it("aligns US marketDate with the NY prev-day 20:00 to 20:00 trading day boundary", () => {
+    expect(marketDate("2026-03-25T10:00:00+09:00", "US")).toBe("2026-03-25");
+    expect(marketDate("2026-12-21T11:00:00+09:00", "US")).toBe("2026-12-21");
+    expect(marketDate("2026-10-05T13:00:00+09:00", "US")).toBe("2026-10-05");
+    expect(marketDate("2026-09-07T23:30:00Z", "US")).toBe("2026-09-07");
+  });
+
+  it("maps official OpenAPI market enums to KR and US", () => {
+    const auth = new AuthSession({
+      schemaVersion: 1,
+      clientId: "client",
+      clientSecret: "secret",
+      renderMode: "realtime",
+      signalDurationSec: 5,
+    });
+    const client = new TossRestClient(auth);
+    for (const market of ["KOSPI", "KOSDAQ", "KR_ETC"]) {
+      expect(
+        client.marketFor({ symbol: "005930", name: "Test", market, currency: "KRW" }),
+      ).toBe("KR");
+    }
+    for (const market of ["NASDAQ", "NYSE", "AMEX", "US_ETC"]) {
+      expect(
+        client.marketFor({ symbol: "AAPL", name: "Test", market, currency: "USD" }),
+      ).toBe("US");
+    }
+  });
+
+  it("rejects delisted stocks in resolveSymbol with DELISTED_SYMBOL", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        response({ access_token: "token", expires_in: 86400 }),
+      )
+      .mockResolvedValueOnce(
+        response({
+          result: [
+            {
+              symbol: "OLD1",
+              name: "Delisted Corp",
+              market: "KOSPI",
+              currency: "KRW",
+              status: "DELISTED",
+            },
+          ],
+        }),
+      );
+    const auth = new AuthSession(
+      {
+        schemaVersion: 1,
+        clientId: "client",
+        clientSecret: "secret",
+        renderMode: "realtime",
+        signalDurationSec: 5,
+      },
+      { fetch },
+    );
+    const client = new TossRestClient(auth, { fetch });
+    await expect(client.resolveSymbol("OLD1")).rejects.toMatchObject({
+      code: "DELISTED_SYMBOL",
+      retryable: false,
+    });
+  });
+
+  it.each([null, { error: { code: "edge-blocked" } }])(
+    "does not interpret a gateway or malformed 404 as a missing stock (%j)",
+    async (body) => {
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(response({ access_token: "token", expires_in: 3600 }))
+        .mockResolvedValueOnce(response(body, 404));
+      const auth = new AuthSession({
+        schemaVersion: 1, clientId: "client", clientSecret: "secret", renderMode: "realtime", signalDurationSec: 5,
+      }, { fetch });
+      const client = new TossRestClient(auth, { fetch });
+      await expect(client.getPrices(["AAPL", "MSFT"])).rejects.toMatchObject({ code: "API" });
+    },
+  );
+
+  it("maps OAuth 400 and 403 edge-blocked to INVALID_CREDENTIALS, normal 403 to IP_NOT_ALLOWED, and adopts TokenSnapshot", async () => {
+    const onTokenIssued = vi.fn();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(response({ error: "invalid_request" }, 400))
+      .mockResolvedValueOnce(response({ error: { code: "edge-blocked" } }, 403))
+      .mockResolvedValueOnce(response({ error: "access_denied" }, 403));
+
+    const settings = {
+      schemaVersion: 1 as const,
+      clientId: "client",
+      clientSecret: "secret",
+      renderMode: "realtime" as const,
+      signalDurationSec: 5,
+    };
+    const auth = new AuthSession(settings, { fetch, onTokenIssued });
+    await expect(auth.getToken()).rejects.toMatchObject({ code: "INVALID_CREDENTIALS" });
+    await expect(auth.getToken()).rejects.toMatchObject({ code: "INVALID_CREDENTIALS" });
+    await expect(auth.getToken()).rejects.toMatchObject({ code: "IP_NOT_ALLOWED" });
+
+    const changed = auth.updateSettings(settings, {
+      accessToken: "adopted-token",
+      expiresAt: Date.now() + 3600_000,
+    });
+    expect(changed).toBe(true);
+    expect(onTokenIssued).toHaveBeenCalledWith("adopted-token");
+    await expect(auth.getToken()).resolves.toBe("adopted-token");
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("Toss trading day", () => {
+  it.each([
+    ["2026-10-05T08:59:59.999+09:00", "2026-10-04"],
+    ["2026-10-05T09:00:00+09:00", "2026-10-05"],
+    ["2026-10-05T13:00:00+09:00", "2026-10-05"],
+    ["2026-12-21T09:59:59+09:00", "2026-12-20"],
+    ["2026-12-21T10:00:00+09:00", "2026-12-21"],
+    ["2026-12-21T14:00:00+09:00", "2026-12-21"],
+    ["2026-03-08T19:59:59-04:00", "2026-03-08"],
+    ["2026-11-01T20:00:00-05:00", "2026-11-02"],
+  ])("maps %s at the 20:00 New York boundary", (timestamp, date) => {
+    expect(marketDate(timestamp, "US")).toBe(date);
+  });
+
+  it("does not substitute a current or future close for a missing previous close", () => {
+    const today = { timestamp: "2026-10-05T13:00:00+09:00", closePrice: "110" };
+    const tomorrow = { timestamp: "2026-10-06T13:00:00+09:00", closePrice: "120" };
+    const dayMarket = "2026-10-05T09:10:00+09:00";
+    expect(selectReferencePrice([today], dayMarket, "US")).toBeUndefined();
+    expect(selectReferencePrice([today, tomorrow], dayMarket, "US")).toBeUndefined();
+  });
+});
+
+describe("Toss session and quota handling", () => {
+  const settings = {
+    schemaVersion: 1, clientId: "client", clientSecret: "secret",
+    renderMode: "realtime", signalDurationSec: 5,
+  } as const;
+
+  it("adopts the validated token on repeated saves and ignores late 401s", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(response({ access_token: "old", expires_in: 86400 }))
+      .mockResolvedValueOnce(response({ access_token: "new", expires_in: 86400 }));
+    const auth = new AuthSession(settings, { fetch });
+    const old = await auth.getToken();
+    const validated = new AuthSession(settings, { fetch });
+    const snapshot = await validated.test();
+    expect(auth.updateSettings(settings, snapshot)).toBe(true);
+    auth.invalidate(old);
+    expect(await auth.getToken()).toBe("new");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("shares one replacement for simultaneous REST 401s across groups", async () => {
+    let issues = 0;
+    const fetch: typeof globalThis.fetch = async (url, options) => {
+      if (String(url).endsWith("/token")) return response({ access_token: String(++issues), expires_in: 86400 });
+      return new Headers(options?.headers).get("Authorization") === "Bearer 1"
+        ? response({}, 401) : response({ result: [] });
+    };
+    const client = new TossRestClient(new AuthSession(settings, { fetch }), { fetch });
+    await Promise.all([client.getPrices(["AAPL"]), client.getStocks(["AAPL"])]);
+    expect(issues).toBe(2);
+  });
+
+  it("applies a lower server limit and Retry-After to the whole group including retries", async () => {
+    vi.useFakeTimers();
+    try {
+      const starts: number[] = [];
+      const fetch: typeof globalThis.fetch = async (url) => {
+        if (String(url).endsWith("/token")) return response({ access_token: "test", expires_in: 86400 });
+        starts.push(Date.now());
+        if (starts.length === 1) return new Response(null, {
+          status: 429, headers: { "Retry-After": "2", "X-RateLimit-Limit": "1" },
+        });
+        return response({ result: [] });
+      };
+      const client = new TossRestClient(new AuthSession(settings, { fetch }), { fetch });
+      const start = Date.now();
+      const pending = Promise.all([client.getPrices(["AAPL"]), client.getPrices(["MSFT"])]);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await pending;
+      expect(starts.map((time) => time - start)).toEqual([0, 2_000, 3_000]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

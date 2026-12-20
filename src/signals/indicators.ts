@@ -1,5 +1,5 @@
 import type { Candle, Market } from "../types.js";
-import { marketDate } from "../toss/rest-client.js";
+import { completedDailyCandles, marketDate } from "../toss/rest-client.js";
 
 /**
  * Simple moving average over the last `period` *completed* daily candles as
@@ -17,19 +17,12 @@ export function movingAverage(
 ): number | undefined {
   if (candles.length === 0 || period <= 0) return undefined;
 
-  const sorted = [...candles].sort((a, b) =>
-    b.timestamp.localeCompare(a.timestamp),
-  );
+  return averageClose(completedDailyCandles(candles, quoteTimestamp, market), period);
+}
 
-  const quoteDate = quoteTimestamp
-    ? marketDate(quoteTimestamp, market)
-    : undefined;
-
-  const completed = quoteDate
-    ? sorted.filter((candle) => marketDate(candle.timestamp, market) < quoteDate)
-    : sorted;
-
-  if (completed.length < period) return undefined;
+/** Input is already filtered and sorted, shared across all MA periods. */
+export function averageClose(completed: readonly Candle[], period: number): number | undefined {
+  if (period <= 0 || completed.length < period) return undefined;
 
   const window = completed.slice(0, period);
   let sum = 0;

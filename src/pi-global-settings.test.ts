@@ -87,6 +87,22 @@ describe("PI global credential commit", () => {
     expect(persist).not.toHaveBeenCalled();
   });
 
+  it("passes the validated token only to the runtime after persistence", async () => {
+    const runtime = fakeRuntime();
+    const token = { accessToken: "mock-token", expiresAt: Date.now() + 3_600_000 };
+    const persist = vi.fn(async (_settings: GlobalSettingsV1) => undefined);
+    const apply = vi.spyOn(runtime, "updateGlobalSettings");
+    const result = await saveValidatedGlobalSettings(runtime, existing, {
+      validate: async () => token,
+      persist,
+    });
+
+    expect(persist).toHaveBeenCalledWith(existing);
+    expect(apply).toHaveBeenCalledWith(existing, { token });
+    expect(apply.mock.invocationCallOrder[0]).toBeGreaterThan(persist.mock.invocationCallOrder[0]!);
+    expect(JSON.stringify([result, ...persist.mock.calls])).not.toContain(token.accessToken);
+  });
+
   it("does not update runtime when persistence fails after validation", async () => {
     const runtime = fakeRuntime();
     await expect(

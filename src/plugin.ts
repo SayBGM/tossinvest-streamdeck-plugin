@@ -19,11 +19,13 @@ const ACTION_UUID = "com.saybgm.tossinvest.quote";
 function actionPort(action: {
   readonly id: string;
   setImage(image: string): Promise<void>;
+  setSettings?(settings: QuoteActionSettingsV1): Promise<void>;
   showAlert(): Promise<void>;
 }): ActionPort {
   return {
     id: action.id,
     setImage: (image) => action.setImage(image),
+    setSettings: action.setSettings?.bind(action),
     showAlert: () => action.showAlert(),
   };
 }
@@ -189,18 +191,17 @@ async function handlePiCommand(raw: unknown, actionId: string): Promise<void> {
         const settings = await queueSettingsSave(() => saveValidatedGlobalSettings(runtime, command, {
           // Validate the candidate in an isolated session. The live runtime is
           // deliberately untouched until this official OAuth request succeeds.
-          validate: async (candidate) => {
-            await new AuthSession(candidate).test();
-          },
+          validate: async (candidate) => new AuthSession(candidate).test(),
           persist: async (settingsToPersist) => {
             await streamDeck.settings.setGlobalSettings(settingsToPersist);
           },
-          apply: async (candidate) => {
+          apply: async (candidate, token) => {
             // Authentication and persistence are complete at this point.
             // Reconnect and refresh quotes in the background so PI save
             // acknowledgement stays within its bounded wait.
             await runtime.updateGlobalSettings(candidate, {
               deferRefresh: true,
+              ...(token ? { token } : {}),
             });
           },
         }));
