@@ -2,10 +2,12 @@ import type { Action } from "@elgato/streamdeck";
 import type {
   GlobalSettingsV1,
   Market,
+  PriceLimit,
   PriceQuote,
   QuoteActionSettingsV1,
   QuoteView,
   Signal,
+  StockInfo,
   TradeTick,
 } from "./types.js";
 import {
@@ -16,7 +18,7 @@ import {
 import { renderQuoteCard, svgToDataUri } from "./renderer/card.js";
 import { RenderScheduler } from "./renderer/scheduler.js";
 import { AuthSession, type TokenSnapshot } from "./toss/auth-session.js";
-import { TossError, safeMessageForError } from "./toss/errors.js";
+import { isActionableError, TossError, safeMessageForError } from "./toss/errors.js";
 import { TossRestClient } from "./toss/rest-client.js";
 import { TossWebSocket } from "./toss/websocket.js";
 import { isPriceText } from "./toss/response-validation.js";
@@ -26,6 +28,8 @@ import { signalSessionKey } from "./signals/indicators.js";
 import {
   acceptsPriceUpdate,
   applyDailyHistory,
+  applyKrBasePrice,
+  limitsFitSession,
   beginQuoteSession,
   createQuoteState,
   clearQuoteSession,
@@ -36,6 +40,7 @@ import {
   type QuoteState,
 } from "./runtime/quote-state.js";
 import { chunkSymbols, RefreshCoordinator } from "./runtime/refresh-coordinator.js";
+import { MarketHours } from "./runtime/market-hours.js";
 import { planSubscriptions } from "./runtime/subscription-plan.js";
 
 export interface ActionPort {
@@ -56,6 +61,10 @@ export interface PiSender {
 }
 
 const HISTORY_TTL_MS = 5 * 60_000;
+const REJECTION_RETRY_MS = 60 * 60_000;
+const LIVE_REFRESH_MS = 60_000;
+const FALLBACK_REFRESH_MS = 10_000;
+const CLOSED_REFRESH_MS = 10 * 60_000;
 const ACTION_UUID = "com.saybgm.tossinvest.quote";
 const SUBSCRIPTION_LIMIT_MESSAGE =
   "실시간 구독 한도 100종목 초과 · 시세를 주기적으로 조회합니다. 다른 종목 키를 제거하면 자동 복구됩니다.";
@@ -71,10 +80,13 @@ export class QuoteRuntime {
   private readonly quotes = new Map<string, QuoteState>();
   private readonly piSender?: PiSender;
   private readonly openUrlImpl?: (url: string) => Promise<void>;
+  private readonly log?: (event: Record<string, unknown>) => void;
+  private readonly loggedFailures = new Map<string, string>();
   private periodicDelay = 0;
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private destroyed = false;
   private readonly refreshes = new RefreshCoordinator();
+  private readonly hours: MarketHours;
   private refreshEpoch = 0;
   private readonly quoteStatusPushes = new Map<string, string>();
 
@@ -88,6 +100,8 @@ export class QuoteRuntime {
         typeof TossWebSocket
       >[1]["WebSocketImpl"];
       readonly openUrl?: (url: string) => Promise<void>;
+      /** Receives failure codes and request ids, never credentials or response bodies. */
+      readonly log?: (event: Record<string, unknown>) => void;
     } = {},
   ) {
     this.globalSettings = migrateGlobalSettings(options.settings);
@@ -96,8 +110,13 @@ export class QuoteRuntime {
       onTokenIssued: (token) => this.socket?.notifyTokenIssued(token),
     });
     this.rest = new TossRestClient(this.auth, { fetch: options.fetch });
+    this.hours = new MarketHours((market) => this.rest.getMarketCalendar(market), () => {
+      this.schedulePeriodicRefresh();
+      void this.renderAll();
+    });
     this.piSender = options.piSender;
     this.openUrlImpl = options.openUrl;
+    this.log = options.log;
     this.socket = new TossWebSocket(this.auth, {
       url: options.socketUrl,
       WebSocketImpl: options.WebSocketImpl,
@@ -110,9 +129,11 @@ export class QuoteRuntime {
             void this.refreshAll();
           }
         }
+        if (state === "backoff") this.logFailure("websocket_disconnected", detail ?? "unknown");
         void this.sendPush({ type: "connection", state, detail });
       },
       onSubscriptions: () => {
+        this.loggedFailures.delete("websocket_disconnected");
         // Remove rejected symbols and let overflow keys use the freed slots.
         this.reconcileSubscriptions();
         void this.renderAll();
@@ -125,6 +146,7 @@ export class QuoteRuntime {
         const quote = this.quotes.get(symbol);
         if (quote) {
           quote.subscriptionRejected = true;
+          quote.subscriptionRejectedAt = Date.now();
           if (quote.lastPrice) {
             quote.status = "stale";
             quote.message = "실시간 구독을 할 수 없어 REST 시세를 표시합니다.";
@@ -277,6 +299,7 @@ export class QuoteRuntime {
       });
     } else if (binding.settings.keyBehavior === "refresh") {
       const quote = this.quotes.get(binding.settings.symbol);
+      this.auth.retryNow();
       if (quote) {
         quote.refreshing = true;
         await this.renderAction(action.id, true);
@@ -408,7 +431,7 @@ export class QuoteRuntime {
 
   private refreshAll(): Promise<void> {
     return this.refreshes.requestBatch(
-      () => this.performRefresh(),
+      () => this.performRefresh().finally(() => this.schedulePeriodicRefresh()),
       () => this.destroyed,
     );
   }
@@ -438,7 +461,7 @@ export class QuoteRuntime {
         (symbol) => this.quotes.get(symbol)?.info?.status !== "DELISTED",
       );
       const [infoBatches, priceBatches] = await Promise.all([
-        Promise.all(batches.map((batch) => this.rest.getStocks(batch))),
+        Promise.all(batches.map((batch) => this.loadStockInfos(batch))),
         Promise.all(
           chunkSymbols(priceSymbols).map((batch) =>
             this.fetchPricesResilient(batch, notFound),
@@ -448,6 +471,7 @@ export class QuoteRuntime {
       const infos = infoBatches.flat();
       const prices = priceBatches.flat();
       if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
+      this.loggedFailures.delete("quote_refresh_failed");
       const infosBySymbol = new Map(
         infos.map((info) => [info.symbol.toUpperCase(), info]),
       );
@@ -491,7 +515,13 @@ export class QuoteRuntime {
           quote.message = "지원하지 않는 시장의 종목입니다.";
           continue;
         }
-        if (quote.market !== market || quote.refreshing) quote.subscriptionRejected = false;
+        // Rejections are rarely fixed by retrying, but a newly listed stock is
+        // accepted once the stream's own symbol list catches up.
+        if (
+          quote.market !== market || quote.refreshing ||
+          (quote.info && quote.info.status !== info.status) ||
+          Date.now() - (quote.subscriptionRejectedAt ?? Date.now()) >= REJECTION_RETRY_MS
+        ) quote.subscriptionRejected = false;
         quote.market = market;
         quote.info = info;
         const price = pricesBySymbol.get(symbol);
@@ -544,6 +574,7 @@ export class QuoteRuntime {
         }
         contexts.push({ symbol, quote, market });
       }
+      for (const market of new Set(contexts.map((context) => context.market))) void this.hours.load(market);
 
       // Metadata is sufficient to validate and subscribe. Start that before
       // the slower per-symbol daily-candle calls so live ticks are not held
@@ -565,58 +596,106 @@ export class QuoteRuntime {
         const age = quote.historyLoadedAt === undefined ? HISTORY_TTL_MS : Date.now() - quote.historyLoadedAt;
         // Batch polls still update the price and range. Manual and new-session
         // requests bypass this cache, as do missing or damaged histories.
-        if (symbolsOverride || age < 0 || age >= HISTORY_TTL_MS || quote.sessionDate !== contextSessionDate) {
+        const needsHistory = symbolsOverride !== undefined || age < 0 || age >= HISTORY_TTL_MS ||
+          quote.sessionDate !== contextSessionDate;
+        const needsLimit = market === "KR" && contextSessionDate !== undefined &&
+          quote.priceLimit?.date !== contextSessionDate;
+        // Both are best-effort: the price stays usable without them and the
+        // next refresh retries. They are applied together because the limits
+        // correct the reference price that signals are measured against.
+        const [candles, limit] = await Promise.all([
+          needsHistory ? this.rest.getCandles(symbol, 130).catch(() => undefined) : undefined,
+          needsLimit ? this.rest.getPriceLimit(symbol).catch(() => undefined) : undefined,
+        ]);
+        if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
+        if (!stillCurrent()) continue;
+        if (needsHistory) {
+          // A failed reload keeps this session's chart and change rate; a new
+          // session has already cleared the previous one's.
+          quote.historyLoadedAt = undefined;
           try {
-            const candles = await this.rest.getCandles(symbol, 130);
-            if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
-            if (!stillCurrent()) continue;
-            applyDailyHistory(quote, candles, market, contextSessionDate);
+            if (candles) applyDailyHistory(quote, candles, market, contextSessionDate);
           } catch {
-            if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
-            if (!stillCurrent()) continue;
-            quote.historyLoadedAt = undefined;
-            quote.referencePrice = undefined;
-            quote.sparkline = undefined;
-            quote.movingAverages = undefined;
+            // Candles in an unexpected currency are discarded as a whole.
           }
         }
-
-        if (market === "KR" && contextSessionDate && quote.priceLimit?.date !== contextSessionDate) {
-          try {
-            const limit = await this.rest.getPriceLimit(symbol);
-            if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
-            if (!stillCurrent()) continue;
-            if (limit.currency === "KRW" && sessionDateFor(limit.timestamp, market) === contextSessionDate) {
-              quote.priceLimit = {
-                upper: numberOrUndefined(limit.upperLimitPrice),
-                lower: numberOrUndefined(limit.lowerLimitPrice),
-                date: contextSessionDate,
-              };
-            }
-          } catch {
-            // Missing limits do not invalidate prices or moving averages.
-          }
+        const limitApplies = contextSessionDate !== undefined && limit?.currency === "KRW" &&
+          await this.limitAppliesTo(quote, limit, contextSessionDate);
+        if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
+        if (!stillCurrent()) continue;
+        if (limit && limitApplies) {
+          quote.priceLimit = {
+            upper: numberOrUndefined(limit.upperLimitPrice),
+            lower: numberOrUndefined(limit.lowerLimitPrice),
+            date: contextSessionDate,
+          };
         }
-
+        applyKrBasePrice(quote, contextSessionDate);
         this.evaluateSignals(quote);
+        // Show each key as soon as its own history is ready.
+        void this.renderSymbol(symbol);
       }
-      await this.renderAll();
     } catch (error) {
       if (this.destroyed || refreshEpoch !== this.refreshEpoch) return;
+      this.logFailure(
+        "quote_refresh_failed",
+        error instanceof TossError ? error.code : "unexpected",
+        error instanceof TossError ? error.requestId : undefined,
+      );
       const message = safeMessageForError(error);
       for (const symbol of symbols) {
         const quote = this.ensureQuote(symbol);
+        // A failed background poll says nothing about a quote the trade stream
+        // keeps current. A refresh the user asked for must report its failure.
+        if (quote?.status === "ready" && !quote.refreshing && this.socket.isSubscribed(symbol)) continue;
         if (quote) {
           quote.status = quote.lastPrice
             ? "stale"
             : error instanceof TossError && error.code === "INVALID_SYMBOL"
               ? "invalid-symbol"
               : "stale";
-          quote.message = quote.lastPrice ? "시세가 지연되었습니다." : message;
+          quote.message = quote.lastPrice && !isActionableError(error)
+            ? "시세가 지연되었습니다."
+            : message;
         }
       }
       await this.renderAll();
     }
+  }
+
+  /**
+   * Limits normally carry the session's date. On weekends, holidays and before
+   * the market opens the response may be stamped with the request time instead.
+   */
+  private async limitAppliesTo(
+    quote: QuoteState,
+    limit: PriceLimit,
+    sessionDate: string,
+  ): Promise<boolean> {
+    const limitDate = sessionDateFor(limit.timestamp, "KR");
+    if (!limit.timestamp || !limitDate || limitDate < sessionDate) return false;
+    if (limitDate === sessionDate) return true;
+    await this.hours.load("KR");
+    return this.hours.tradingDateAt("KR", Date.parse(limit.timestamp)) === sessionDate &&
+      limitsFitSession(quote, limit);
+  }
+
+  /** Metadata rarely changes, so a failed lookup must not discard fresh prices. */
+  private async loadStockInfos(batch: readonly string[]): Promise<StockInfo[]> {
+    try {
+      return await this.rest.getStocks(batch);
+    } catch (error) {
+      const known = batch.flatMap((symbol) => this.quotes.get(symbol)?.info ?? []);
+      if (known.length < batch.length) throw error;
+      return known;
+    }
+  }
+
+  /** Logs an outage once, with the request id Toss support asks for. */
+  private logFailure(event: string, code: string, requestId?: string): void {
+    if (this.loggedFailures.get(event) === code) return;
+    this.loggedFailures.set(event, code);
+    this.log?.({ event, code, requestId });
   }
 
   private async fetchPricesResilient(
@@ -654,7 +733,7 @@ export class QuoteRuntime {
     await this.refreshes.requestSymbol(
       symbol,
       () => this.quotes.get(symbol)?.sessionVersion,
-      () => this.performRefresh([symbol]),
+      () => this.performRefresh([symbol]).finally(() => this.schedulePeriodicRefresh()),
       () => this.destroyed,
     );
     const refreshed = this.quotes.get(symbol)?.status === "ready";
@@ -871,6 +950,10 @@ export class QuoteRuntime {
       refreshing: quote?.refreshing,
       live: this.socket.isSubscribed(settings.symbol) && !quote?.subscriptionRejected && !capped,
       signal: capped ? undefined : quote?.activeSignal?.signal,
+      closedLabel: this.closedLabel(quote),
+      marketNotice: quote?.info?.koreanMarketDetail?.krxTradingSuspended
+        ? "거래정지"
+        : quote?.info?.koreanMarketDetail?.liquidationTrading ? "정리매매" : undefined,
     };
   }
 
@@ -888,9 +971,26 @@ export class QuoteRuntime {
     return false;
   }
 
+  private closedLabel(quote: QuoteState | undefined): QuoteView["closedLabel"] {
+    if (quote?.status !== "ready" || !quote.market) return undefined;
+    const phase = this.hours.phase(quote.market);
+    return phase === "closed" ? "마감" : phase === "holiday" ? "휴장" : undefined;
+  }
+
+  /** Prices do not move while every shown market is closed, so poll rarely until one opens. */
+  private refreshDelay(): number {
+    const normal = this.socket.currentState === "connected" ? LIVE_REFRESH_MS : FALLBACK_REFRESH_MS;
+    const quotes = [...this.bindings.values()].flatMap(
+      ({ settings }) => settings.symbol ? [this.quotes.get(settings.symbol)] : [],
+    );
+    if (quotes.length === 0 || quotes.some((quote) => !this.closedLabel(quote))) return normal;
+    const opens = quotes.map((quote) => this.hours.nextOpen(quote!.market!) ?? Date.now());
+    return Math.max(1_000, Math.min(CLOSED_REFRESH_MS, Math.min(...opens) - Date.now()));
+  }
+
   private schedulePeriodicRefresh(): void {
     if (this.destroyed) return;
-    const delay = this.socket.currentState === "connected" ? 60_000 : 10_000;
+    const delay = this.refreshDelay();
     // Repeated backoffs must not postpone REST fallback. A state transition
     // during an in-flight poll may already have armed the next timer.
     if (this.refreshTimer && this.periodicDelay === delay) return;

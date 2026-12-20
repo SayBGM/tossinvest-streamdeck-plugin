@@ -1,6 +1,7 @@
 import type {
   Candle,
   Market,
+  MarketCalendar,
   PriceLimit,
   PriceQuote,
   StockInfo,
@@ -10,6 +11,7 @@ import { TossError } from "./errors.js";
 import { RateGate } from "./rate-gate.js";
 import {
   parseCandlesResponse,
+  parseMarketCalendarResponse,
   parsePriceLimitResponse,
   parsePricesResponse,
   parseStocksResponse,
@@ -18,6 +20,21 @@ import { normalizeSymbol } from "../settings.js";
 
 interface ApiErrorEnvelope {
   error?: { requestId?: unknown; code?: unknown; message?: unknown };
+}
+
+/** Keeps only the machine code and request id, never the server's free text. */
+async function readFailure(response: Response): Promise<{ code: string; requestId?: string }> {
+  let details: ApiErrorEnvelope | null = null;
+  try {
+    details = (await response.json()) as ApiErrorEnvelope | null;
+  } catch {
+    /* ignored */
+  }
+  const { code, requestId } = details?.error ?? {};
+  return {
+    code: typeof code === "string" ? code : "unknown",
+    requestId: typeof requestId === "string" ? requestId : undefined,
+  };
 }
 
 const MAX_AUTOMATIC_RETRY_DELAY_MS = 60_000;
@@ -50,6 +67,7 @@ export class TossRestClient {
   private readonly marketData = new RateGate(Math.ceil(1_000 / 15));
   private readonly stock = new RateGate(200);
   private readonly chart = new RateGate(50);
+  private readonly marketInfo = new RateGate(334);
 
   constructor(
     private readonly auth: AuthSession,
@@ -100,6 +118,14 @@ export class TossRestClient {
     );
   }
 
+  async getMarketCalendar(market: Market): Promise<MarketCalendar> {
+    return this.request(
+      this.marketInfo,
+      `/api/v1/market-calendar/${market}`,
+      (payload) => parseMarketCalendarResponse(payload, market),
+    );
+  }
+
   async resolveSymbol(symbol: string): Promise<StockInfo> {
     const normalized = this.normalizeSymbol(symbol);
     const stocks = await this.getStocks([normalized]);
@@ -146,7 +172,7 @@ export class TossRestClient {
     gate: RateGate,
     path: string,
     parseResult: (payload: unknown) => T,
-    retry = true,
+    retries: { readonly auth: boolean; readonly rate: boolean } = { auth: true, rate: true },
   ): Promise<T> {
     // Every attempt, including a retry, competes for the same group quota.
     const { token, response } = await gate.run(async () => {
@@ -172,38 +198,33 @@ export class TossRestClient {
 
     if (response.status === 401) {
       this.auth.invalidate(token);
-      if (!retry) throw new TossError("AUTH_REQUIRED", "Token rejected", true);
-      return this.request(gate, path, parseResult, false);
+      if (retries.auth) return this.request(gate, path, parseResult, { ...retries, auth: false });
+      // A token issued moments ago is only revoked when another program
+      // using the same credentials has requested its own.
+      const { code, requestId } = await readFailure(response);
+      throw new TossError(
+        code === "token-revoked" ? "TOKEN_REVOKED" : "AUTH_REQUIRED", "Token rejected", true, requestId,
+      );
     }
     if (response.status === 403) {
-      throw new TossError("IP_NOT_ALLOWED", "IP address is not allowed", false);
+      const { code, requestId } = await readFailure(response);
+      throw code === "edge-blocked" || code === "forbidden"
+        ? new TossError("ACCESS_BLOCKED", `Request was blocked (${code})`, false, requestId)
+        : new TossError("IP_NOT_ALLOWED", "IP address is not allowed", false, requestId);
     }
     if (response.status === 429) {
-      if (retry) return this.request(gate, path, parseResult, false);
+      if (retries.rate) return this.request(gate, path, parseResult, { ...retries, rate: false });
       throw new TossError("RATE_LIMITED", "Rate limit exceeded", true);
     }
     if (!response.ok) {
-      let details: ApiErrorEnvelope = {};
-      try {
-        details = (await response.json()) as ApiErrorEnvelope;
-      } catch {
-        /* ignored */
-      }
-      const requestId =
-        typeof details?.error?.requestId === "string"
-          ? details.error.requestId
-          : undefined;
-      const code =
-        typeof details?.error?.code === "string"
-          ? details.error.code
-          : "unknown";
+      const { code, requestId } = await readFailure(response);
       // Only this error justifies splitting a price batch. A gateway 404
       // must not trigger a request for every symbol.
       if (response.status === 404 && code === "stock-not-found") {
         throw new TossError("INVALID_SYMBOL", "Stock was not found", false, requestId);
       }
       throw new TossError(
-        "API",
+        code === "maintenance" ? "MAINTENANCE" : "API",
         `API request failed (${response.status})`,
         response.status >= 500,
         requestId,

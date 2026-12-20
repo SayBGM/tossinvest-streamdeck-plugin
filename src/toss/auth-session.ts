@@ -7,6 +7,10 @@ interface TokenResponse {
   expires_in?: unknown;
 }
 
+/** Retrying cannot fix these; an allowed IP is picked up sooner than a typo. */
+const REJECTED_RETRY_MS = 5 * 60_000;
+const IP_RETRY_MS = 60_000;
+
 export interface TokenSnapshot {
   readonly accessToken: string;
   readonly expiresAt: number;
@@ -30,6 +34,7 @@ export class AuthSession {
   private expiresAt = 0;
   private issuance?: Promise<string>;
   private generation = 0;
+  private rejection?: { readonly error: TossError; readonly retryAt: number };
 
   constructor(settings: GlobalSettingsV1, options: AuthSessionOptions = {}) {
     this.settings = settings;
@@ -50,6 +55,7 @@ export class AuthSession {
       const tokenChanged = this.accessToken !== adoptedToken.accessToken;
       this.generation += 1;
       this.issuance = undefined;
+      this.rejection = undefined;
       this.cacheToken(adoptedToken);
       if (tokenChanged) this.onTokenIssued?.(adoptedToken.accessToken);
       return credentialsChanged || tokenChanged;
@@ -71,6 +77,12 @@ export class AuthSession {
     this.renewAt = 0;
     this.expiresAt = 0;
     this.issuance = undefined;
+    this.rejection = undefined;
+  }
+
+  /** Lets a user-requested refresh retry credentials that were just rejected. */
+  retryNow(): void {
+    this.rejection = undefined;
   }
 
   async test(): Promise<TokenSnapshot> {
@@ -87,8 +99,15 @@ export class AuthSession {
       return this.accessToken;
     }
     if (this.issuance) return this.issuance;
+    if (this.rejection && this.rejection.retryAt > this.now()) throw this.rejection.error;
     const generation = this.generation;
-    const operation = this.issue(generation).finally(() => {
+    const operation = this.issue(generation).catch((error: unknown) => {
+      if (generation === this.generation && error instanceof TossError && !error.retryable) {
+        const wait = error.code === "IP_NOT_ALLOWED" ? IP_RETRY_MS : REJECTED_RETRY_MS;
+        this.rejection = { error, retryAt: this.now() + wait };
+      }
+      throw error;
+    }).finally(() => {
       if (this.issuance === operation) this.issuance = undefined;
     });
     this.issuance = operation;

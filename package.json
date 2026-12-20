@@ -1,6 +1,6 @@
 {
   "name": "tossinvest-streamdeck-plugin",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Unofficial Toss Securities quote plugin for Stream Deck",
   "type": "module",
   "private": true,
@@ -20,25 +20,25 @@
     "package:smoke": "node scripts/verify-package.mjs && node scripts/runtime-smoke.mjs && node scripts/verify-plugin-runtime.mjs && node scripts/verify-pi-transport.mjs && node scripts/verify-pi-host-runtime.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
   "dependencies": {
-    "@elgato/streamdeck": "2.1.2",
-    "ws": "8.21.3"
+    "@elgato/streamdeck": "3.0.8",
+    "ws": "8.23.4"
   },
   "devDependencies": {
-    "@elgato/cli": "1.9.0",
+    "@elgato/cli": "1.10.7",
     "@playwright/test": "^1.63.0",
     "@rollup/plugin-commonjs": "28.0.9",
     "@rollup/plugin-node-resolve": "16.0.1",
     "@rollup/plugin-typescript": "12.1.4",
     "@types/node": "24.3.0",
     "@types/ws": "8.18.1",
-    "@vitest/coverage-v8": "4.1.11",
+    "@vitest/coverage-v8": "4.1.12",
     "adm-zip": "^0.6.0",
     "rollup": "^4.63.1",
     "tslib": "2.8.1",
     "typescript": "5.9.3",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   }
 }

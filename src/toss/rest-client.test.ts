@@ -5,6 +5,7 @@ import {
   TossRestClient,
 } from "./rest-client.js";
 import { AuthSession } from "./auth-session.js";
+import { TossError } from "./errors.js";
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -365,7 +366,9 @@ describe("Toss REST client", () => {
     };
     const auth = new AuthSession(settings, { fetch, onTokenIssued });
     await expect(auth.getToken()).rejects.toMatchObject({ code: "INVALID_CREDENTIALS" });
+    auth.retryNow();
     await expect(auth.getToken()).rejects.toMatchObject({ code: "INVALID_CREDENTIALS" });
+    auth.retryNow();
     await expect(auth.getToken()).rejects.toMatchObject({ code: "IP_NOT_ALLOWED" });
 
     const changed = auth.updateSettings(settings, {
@@ -432,6 +435,71 @@ describe("Toss session and quota handling", () => {
     const client = new TossRestClient(new AuthSession(settings, { fetch }), { fetch });
     await Promise.all([client.getPrices(["AAPL"]), client.getStocks(["AAPL"])]);
     expect(issues).toBe(2);
+  });
+
+  it.each([
+    [403, "ip-not-allowed", "IP_NOT_ALLOWED"],
+    [403, "edge-blocked", "ACCESS_BLOCKED"],
+    [403, "forbidden", "ACCESS_BLOCKED"],
+    [401, "token-revoked", "TOKEN_REVOKED"],
+    [401, "invalid-token", "AUTH_REQUIRED"],
+    [500, "maintenance", "MAINTENANCE"],
+    [500, "internal-error", "API"],
+  ])("explains HTTP %i %s as %s and keeps the request id", async (status, code, expected) => {
+    const fetch: typeof globalThis.fetch = async (url) => String(url).endsWith("/token")
+      ? response({ access_token: "test", expires_in: 86400 })
+      : response({ error: { code, requestId: "request-1", message: "server text" } }, status);
+    const client = new TossRestClient(new AuthSession(settings, { fetch }), { fetch });
+    const error = await client.getPrices(["AAPL"]).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ code: expected, requestId: "request-1" });
+    expect(String(error)).not.toContain("server text");
+  });
+
+  it.each([
+    ["invalid_client", 401, 300_000],
+    ["access_denied", 403, 60_000],
+  ])("pauses token requests after %s until a retry is due or requested", async (error, status, wait) => {
+    let now = 0;
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => response({ error }, status));
+    const auth = new AuthSession(settings, { fetch, now: () => now });
+    for (let poll = 0; poll < 5; poll += 1) await expect(auth.getToken()).rejects.toBeInstanceOf(TossError);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    auth.retryNow();
+    await expect(auth.getToken()).rejects.toBeInstanceOf(TossError);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    now = wait - 1;
+    await expect(auth.getToken()).rejects.toBeInstanceOf(TossError);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    now = wait;
+    await expect(auth.getToken()).rejects.toBeInstanceOf(TossError);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    // Changed credentials are tried at once.
+    auth.updateSettings({ ...settings, clientSecret: "other" });
+    await expect(auth.getToken()).rejects.toBeInstanceOf(TossError);
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps retrying token requests after temporary failures", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(response({}, 503))
+      .mockResolvedValueOnce(response({ access_token: "token", expires_in: 86400 }));
+    const auth = new AuthSession(settings, { fetch });
+    await expect(auth.getToken()).rejects.toMatchObject({ code: "NETWORK" });
+    await expect(auth.getToken()).rejects.toMatchObject({ code: "API" });
+    await expect(auth.getToken()).resolves.toBe("token");
+  });
+
+  it("recovers when an expired token is followed by a rate limit", async () => {
+    const replies = [
+      response({ error: { code: "expired-token" } }, 401),
+      new Response(null, { status: 429, headers: { "Retry-After": "0" } }),
+      response({ result: [] }),
+    ];
+    const fetch: typeof globalThis.fetch = async (url) => String(url).endsWith("/token")
+      ? response({ access_token: "test", expires_in: 86400 }) : replies.shift()!;
+    const client = new TossRestClient(new AuthSession(settings, { fetch }), { fetch });
+    await expect(client.getPrices(["AAPL"])).resolves.toEqual([]);
   });
 
   it("applies a lower server limit and Retry-After to the whole group including retries", async () => {

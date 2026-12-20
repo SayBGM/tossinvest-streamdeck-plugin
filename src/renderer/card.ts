@@ -573,6 +573,7 @@ const DOT_X = 134;
 const DOT_Y = 21;
 /** Title text must stay clear of the status dot at the top-right corner. */
 const TITLE_MAX_WIDTH = DOT_X - 3 - 6 - PAD;
+const CLOSED_FONT = 14;
 
 const SIGNAL_LABEL_BASELINE = 78;
 const SIGNAL_PRICE_BASELINE = 122;
@@ -682,12 +683,23 @@ export function renderQuoteCard(view: QuoteView): string {
     priceFit.tier,
   );
   const changeRow = renderChangeRow(view, metrics, CHANGE_BASELINE, 22, 16);
-  const dot = `<circle cx="${DOT_X}" cy="${DOT_Y}" r="3" fill="${dotColor}"/>`;
-  const notice = delayed && view.message ? renderQuoteNotice(view.message) : "";
+  // Outside trading hours "is it live" has no meaning; say that it is closed.
+  const closedLabel = delayed || view.refreshing ? undefined : view.closedLabel;
+  const dot = closedLabel
+    ? textNode(closedLabel, WIDTH - PAD, TITLE_BASELINE, CLOSED_FONT, COLORS.muted, 600, "end")
+    : `<circle cx="${DOT_X}" cy="${DOT_Y}" r="3" fill="${dotColor}"/>`;
+  const titleMaxWidth = closedLabel
+    ? Math.floor(CONTENT_WIDTH - measureText(closedLabel, CLOSED_FONT) - 6)
+    : TITLE_MAX_WIDTH;
+  const notice = delayed && view.message
+    ? renderQuoteNotice(view.message)
+    : view.marketNotice
+      ? textNode(view.marketNotice, PAD, 124, 22, COLORS.amber, 700)
+      : "";
 
   // 1. 차트 모드: 종목명 / 현재가 / 등락률·등락액 / 스파크라인
   if (viewMode === "chart") {
-    const title = fitTitle(view, TITLE_MAX_WIDTH);
+    const title = fitTitle(view, titleMaxWidth);
     const sparklineSvg =
       !notice && showChart && view.sparkline && view.sparkline.length >= 2
         ? renderSparkline(view.sparkline, metrics.color, CONTENT_WIDTH, 32, PAD, 98)
@@ -701,16 +713,16 @@ export function renderQuoteCard(view: QuoteView): string {
   }
 
   // 2. 시세 모드: 종목명+티커 / 현재가 / 등락률·등락액 / 고가·저가 두 줄
-  const title = fitTitle(view, TITLE_MAX_WIDTH);
+  const title = fitTitle(view, titleMaxWidth);
   const symbol = (view.symbol || "").trim();
   const tickerFont = 16;
   const tickerWidth = measureText(symbol, tickerFont);
   const showTicker =
     symbol.length > 0 &&
     symbol !== title.text &&
-    title.width + 8 + tickerWidth <= TITLE_MAX_WIDTH;
+    title.width + 8 + tickerWidth <= titleMaxWidth;
   const tickerNode = showTicker
-    ? textNode(symbol, PAD + TITLE_MAX_WIDTH, TITLE_BASELINE, tickerFont, COLORS.muted, 600, "end")
+    ? textNode(symbol, PAD + titleMaxWidth, TITLE_BASELINE, tickerFont, COLORS.muted, 600, "end")
     : "";
 
   return svgDocument(`${textNode(title.text, PAD, TITLE_BASELINE, title.fontSize, COLORS.text, 700)}

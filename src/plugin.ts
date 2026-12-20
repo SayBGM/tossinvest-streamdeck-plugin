@@ -43,6 +43,7 @@ class QuoteAction extends SingletonAction<QuoteActionSettingsV1> {
   override async onDidReceiveSettings(
     ev: DidReceiveSettingsEvent<QuoteActionSettingsV1>,
   ): Promise<void> {
+    if (!ev.action.isKey()) return;
     await runtime.settingsChanged(actionPort(ev.action), ev.payload.settings);
   }
 
@@ -95,6 +96,7 @@ const runtime = createRuntime({
   openUrl: async (url) => {
     await streamDeck.system.openUrl(url);
   },
+  log: (event) => streamDeck.logger.warn(safeSerialize(event)),
 });
 
 streamDeck.logger.setLevel("info");

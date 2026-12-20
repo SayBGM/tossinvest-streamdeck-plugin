@@ -539,6 +539,21 @@ describe("quote card", () => {
     expect(staleSvg).toMatch(/<circle cx="134"[^>]*fill="#FFB020"/);
   });
 
+  it("replaces the status dot with the closed label only while the quote is settled", () => {
+    const view = {
+      symbol: "005930", name: "삼성전자", currency: "KRW", status: "ready",
+      lastPrice: "74200", referencePrice: "72000", closedLabel: "마감",
+    } as const;
+    const closed = renderQuoteCard(view);
+    expect(closed).toContain(">마감<");
+    expect(closed).toContain(">삼성전자<");
+    expect(closed).not.toContain('<circle cx="134"');
+    for (const busy of [{ ...view, refreshing: true }, { ...view, status: "stale" as const }]) {
+      expect(renderQuoteCard(busy)).not.toContain(">마감<");
+      expect(renderQuoteCard(busy)).toContain('<circle cx="134"');
+    }
+  });
+
   it("degrades price tiers progressively", () => {
     expect(formatPriceTier("522.6", "USD", true, 0)).toBe("$522.60");
     expect(formatPriceTier("522.6", "USD", true, 1)).toBe("522.60");

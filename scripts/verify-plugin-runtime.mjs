@@ -108,7 +108,7 @@ try {
         registered = true;
         resolveRegistered();
       }
-      if (message.event === "getGlobalSettings") socket.send(JSON.stringify({ event: "didReceiveGlobalSettings", payload: { settings: {} } }));
+      if (message.event === "getGlobalSettings") socket.send(JSON.stringify({ event: "didReceiveGlobalSettings", id: message.id, payload: { settings: {} } }));
     });
   });
 

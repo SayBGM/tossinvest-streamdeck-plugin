@@ -18,4 +18,12 @@ describe("safe logging", () => {
     expect(output).not.toContain("tscs_live_secret67890");
     expect(output).toContain("[REDACTED]");
   });
+
+  it("redacts access tokens in free text but keeps failure codes readable", () => {
+    const output = safeSerialize({ error: "token eyJraWQiOiJr.eyJzdWIiOiJj.c2ln failed" });
+    expect(output).not.toContain("eyJ");
+    expect(output).toContain("failed");
+    const event = { event: "quote_refresh_failed", code: "auth-revoked", requestId: "01HXYZABCDEFG123456789" };
+    expect(JSON.parse(safeSerialize(event))).toEqual(event);
+  });
 });

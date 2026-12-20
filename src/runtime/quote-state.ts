@@ -1,6 +1,7 @@
 import type {
   Candle,
   Market,
+  PriceLimit,
   QuoteView,
   Signal,
   StockInfo,
@@ -12,6 +13,7 @@ import {
 } from "../signals/detector.js";
 import { averageClose } from "../signals/indicators.js";
 import { TossError } from "../toss/errors.js";
+import { krBasePriceFromLimits } from "../toss/reference-price.js";
 import { completedDailyCandles, marketDate } from "../toss/rest-client.js";
 
 /** Mutable data owned by one validated quote symbol. */
@@ -35,6 +37,7 @@ export interface QuoteState {
   pendingSessionDate?: string;
   sessionVersion?: number;
   subscriptionRejected?: boolean;
+  subscriptionRejectedAt?: number;
   subscriptionCapped?: boolean;
   readonly signalMemory: SignalMemory;
   activeSignal?: { signal: Signal; timer: ReturnType<typeof setTimeout> };
@@ -152,6 +155,32 @@ export function mergeLatestPrice(quote: QuoteState, price: string, timestamp: st
   if (quote.sparkline?.length) {
     quote.sparkline = [...quote.sparkline.slice(0, -1), Number(price)];
   }
+}
+
+/**
+ * KR change rates are measured against the KRX base price, which a daily close
+ * (the last KRX+NXT trade) can differ from. Price limits reveal that base.
+ */
+export function applyKrBasePrice(quote: QuoteState, sessionDate: string | undefined): void {
+  if (!sessionDate || quote.priceLimit?.date !== sessionDate) return;
+  const { upper, lower } = quote.priceLimit;
+  const base = krBasePriceFromLimits(upper, lower, numberOrUndefined(quote.referencePrice));
+  if (base !== undefined) quote.referencePrice = String(base);
+}
+
+/**
+ * Whether limits stamped after the quote's session are still that session's.
+ * Off hours they may already be the next one's, whose base sits at the current
+ * price instead of the previous close.
+ */
+export function limitsFitSession(quote: QuoteState, limit: PriceLimit): boolean {
+  const previous = numberOrUndefined(quote.referencePrice);
+  const current = numberOrUndefined(quote.lastPrice);
+  const base = krBasePriceFromLimits(
+    numberOrUndefined(limit.upperLimitPrice), numberOrUndefined(limit.lowerLimitPrice), previous,
+  );
+  return previous !== undefined && current !== undefined && base !== undefined &&
+    Math.abs(base - previous) <= Math.abs(base - current);
 }
 
 export function applyDailyHistory(

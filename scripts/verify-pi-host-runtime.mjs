@@ -162,7 +162,7 @@ try {
           resolvePromise();
         }
         if (message.event === "getGlobalSettings") {
-          socket.send(JSON.stringify({ event: "didReceiveGlobalSettings", payload: { settings: {} } }));
+          socket.send(JSON.stringify({ event: "didReceiveGlobalSettings", id: message.id, payload: { settings: { renderMode: "economy" } } }));
         }
       });
     });
@@ -195,6 +195,9 @@ try {
   await waitFor(() => hostMessages.some((message) => message.event === "setImage" && message.context === keyA), "첫 번째 액션이 SDK actionStore에 등록되지 않았습니다.");
   sendHostEvent("propertyInspectorDidAppear", keyA);
   await waitFor(() => hostMessages.some((message) => message.event === "sendToPropertyInspector" && message.context === keyA && message.payload?.type === "init"), "첫 번째 PI init 응답이 없습니다.");
+
+  // 저장된 전역 설정은 시작할 때 요청 id로 짝지은 응답에서만 읽힌다.
+  await waitFor(() => hostMessages.some((message) => message.event === "sendToPropertyInspector" && (message.payload?.globalSettings ?? message.payload?.settings)?.renderMode === "economy"), "저장된 전역 설정을 시작할 때 읽지 못했습니다.");
 
   const commandA = await runPiTransport(pluginDir, keyA);
   pluginSocket.send(JSON.stringify(commandA));

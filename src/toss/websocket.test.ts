@@ -448,6 +448,39 @@ describe("Toss subscription recovery", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("slows down when accepted connections keep dropping and recovers after a stable one", async () => {
+    vi.useFakeTimers();
+    try {
+      const { socket, first } = await openSocket();
+      const dropAndMeasure = async (current: FakeSocket) => {
+        const count = FakeSocket.instances.length;
+        current.frame({ type: "error", error: { code: "auth-revoked" } });
+        const start = Date.now();
+        while (FakeSocket.instances.length === count) await vi.advanceTimersByTimeAsync(100);
+        const next = FakeSocket.latest!;
+        next.readyState = FakeSocket.OPEN;
+        next.emit("open");
+        next.acknowledge(["trade:us:AAPL"]);
+        return { next, waited: Date.now() - start };
+      };
+      first.acknowledge(["trade:us:AAPL"]);
+      const waits: number[] = [];
+      let current = first;
+      for (let drop = 0; drop < 4; drop += 1) {
+        const { next, waited } = await dropAndMeasure(current);
+        waits.push(waited);
+        current = next;
+      }
+      expect(waits).toEqual([1_000, 2_000, 4_000, 8_000]);
+      await vi.advanceTimersByTimeAsync(59_000);
+      current.frame({ type: "pong" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      current.frame({ type: "pong" });
+      expect((await dropAndMeasure(current)).waited).toBe(1_000);
+      socket.stop();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("reconnects when a declaration goes unanswered and cancels timers on stop", async () => {
     vi.useFakeTimers();
     try {

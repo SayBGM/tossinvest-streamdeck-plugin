@@ -1,6 +1,9 @@
 import type {
   Candle,
   KrMarketDetail,
+  Market,
+  MarketCalendar,
+  MarketDay,
   PriceLimit,
   PriceQuote,
   StockInfo,
@@ -312,6 +315,36 @@ export function parsePriceLimitResponse(payload: unknown): PriceLimit {
       ...(upper === undefined ? {} : { upperLimitPrice: upper }),
       ...(lower === undefined ? {} : { lowerLimitPrice: lower }),
       currency: parsedCurrency,
+    };
+  });
+}
+
+function parseMarketDay(value: unknown, market: Market): MarketDay {
+  const day = objectValue(value);
+  const date = day && requiredString(day, "date");
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw invalidResponse();
+  // KR nests its sessions under `integrated`, which is null on a holiday.
+  const sessions = market === "KR" ? objectValue(day.integrated) : day;
+  const times = ["dayMarket", "preMarket", "regularMarket", "afterMarket"].flatMap((name) => {
+    const session = sessions?.[name];
+    if (session === undefined || session === null) return [];
+    const start = dateTime(objectValue(session)?.startTime);
+    const end = dateTime(objectValue(session)?.endTime);
+    if (!start || !end || Date.parse(end) <= Date.parse(start)) throw invalidResponse();
+    return [Date.parse(start), Date.parse(end)];
+  });
+  return times.length === 0
+    ? { date }
+    : { date, opensAt: Math.min(...times), closesAt: Math.max(...times) };
+}
+
+export function parseMarketCalendarResponse(payload: unknown, market: Market): MarketCalendar {
+  return parseEnvelopeResult(payload, (result) => {
+    const calendar = objectValue(result);
+    return {
+      today: parseMarketDay(calendar?.today, market),
+      previous: parseMarketDay(calendar?.previousBusinessDay, market),
+      next: parseMarketDay(calendar?.nextBusinessDay, market),
     };
   });
 }

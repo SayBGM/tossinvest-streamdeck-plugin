@@ -15,6 +15,7 @@ interface Target {
   timer?: ReturnType<typeof setTimeout>;
   rendering: boolean;
   lastKey?: string;
+  committingKey?: string;
   lastImage?: string;
 }
 
@@ -83,7 +84,11 @@ export class RenderScheduler {
     if (target.rendering || this.destroyed || this.targets.get(target.id) !== target) return;
     const request = target.pending;
     target.pending = undefined;
-    if (!request || request.key === target.lastKey) return;
+    // Compare with the frame that will be on the key once queued work is done.
+    // Comparing with the last committed one would drop a change back to it and
+    // leave the outdated queued frame on the key.
+    const upcomingKey = this.queue.get(target.id)?.request.key ?? target.committingKey ?? target.lastKey;
+    if (!request || request.key === upcomingKey) return;
     target.rendering = true;
     try {
       const image = await request.render();
@@ -115,6 +120,7 @@ export class RenderScheduler {
       const entry = this.nextEntry();
       if (!entry) return;
       this.committing = true;
+      entry.target.committingKey = entry.request.key;
       void Promise.resolve()
         .then(() => {
           if (this.destroyed || this.targets.get(entry.target.id) !== entry.target) return;
@@ -135,6 +141,7 @@ export class RenderScheduler {
         })
         .finally(() => {
           this.committing = false;
+          entry.target.committingKey = undefined;
           this.lastCommitAt = Date.now();
           this.drainQueue();
         });

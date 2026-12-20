@@ -68,6 +68,37 @@ const fixtures: ReadonlyArray<{ readonly label: string; readonly view: QuoteView
     },
   },
   {
+    label: "거래정지",
+    view: {
+      symbol: "000000",
+      name: "거래정지 종목",
+      market: "KR",
+      currency: "KRW",
+      status: "ready",
+      lastPrice: "5000",
+      referencePrice: "5000",
+      sparkline: [4900, 4950, 5000, 5000],
+      marketNotice: "거래정지",
+      viewMode: "chart",
+    },
+  },
+  {
+    label: "장 마감 · 차트",
+    view: {
+      symbol: "323410", name: "카카오뱅크", market: "KR", currency: "KRW", status: "ready",
+      lastPrice: "74200", referencePrice: "72000", closedLabel: "마감",
+      sparkline: [70100, 71400, 70800, 72900, 73600, 74200], viewMode: "chart",
+    },
+  },
+  {
+    label: "휴장 · 시세",
+    view: {
+      symbol: "TSLA", name: "테슬라", market: "US", currency: "USD", status: "ready",
+      lastPrice: "352.90", referencePrice: "376.37", highPrice: "364.69", lowPrice: "351.32",
+      closedLabel: "휴장", viewMode: "detail",
+    },
+  },
+  {
     label: "인증 필요",
     view: {
       symbol: "",

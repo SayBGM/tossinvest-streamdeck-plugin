@@ -36,6 +36,7 @@ const WS_URL = "wss://openapi-ws.tossinvest.com/ws/v1";
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 15_000;
+const STABLE_CONNECTION_MS = 60_000;
 
 export class TossWebSocket {
   private readonly url: string;
@@ -58,6 +59,7 @@ export class TossWebSocket {
   private handshakeTimer?: ReturnType<typeof setTimeout>;
   private heartbeatDeadlineTimer?: ReturnType<typeof setTimeout>;
   private reconnectAttempt = 0;
+  private acceptedAt?: number;
   private stopped = false;
   private declarationId = 0;
   private nextDeclareAt = 0;
@@ -296,7 +298,7 @@ export class TossWebSocket {
       if (!this.pendingId || frame.id !== this.pendingId ||
           !Array.isArray(frame.subscribed) || !Array.isArray(frame.rejected)) return;
       this.clearPendingAck();
-      this.reconnectAttempt = 0;
+      this.acceptedAt ??= this.now();
       this.confirmed.clear();
       const subscribed = new Set<unknown>(frame.subscribed);
       for (const [symbol, market] of this.desired) {
@@ -452,6 +454,12 @@ export class TossWebSocket {
   }
 
   private clearSocketState(): void {
+    // Only a connection that lasted ends the backoff. Two programs sharing one
+    // API key would otherwise revoke each other's token every second.
+    if (this.acceptedAt !== undefined && this.now() - this.acceptedAt >= STABLE_CONNECTION_MS) {
+      this.reconnectAttempt = 0;
+    }
+    this.acceptedAt = undefined;
     this.activeToken = undefined;
     this.lastClientSendAt = 0;
     this.stopHeartbeat();

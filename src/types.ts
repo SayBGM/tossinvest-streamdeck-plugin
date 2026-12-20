@@ -71,6 +71,19 @@ export interface StockInfo {
   readonly koreanMarketDetail?: KrMarketDetail | null;
 }
 
+/** Trading window from the first to the last session; absent on a holiday. */
+export interface MarketDay {
+  readonly date: string;
+  readonly opensAt?: number;
+  readonly closesAt?: number;
+}
+
+export interface MarketCalendar {
+  readonly today: MarketDay;
+  readonly previous: MarketDay;
+  readonly next: MarketDay;
+}
+
 export interface PriceQuote {
   readonly symbol: string;
   readonly timestamp: string | null;
@@ -117,6 +130,10 @@ export interface QuoteView {
   /** True while the trade WebSocket is connected; false means REST fallback only. */
   readonly live?: boolean;
   readonly signal?: Signal;
+  /** Short market state such as 거래정지 that replaces the chart or day range. */
+  readonly marketNotice?: string;
+  /** Set outside trading hours; replaces the connection dot. */
+  readonly closedLabel?: "마감" | "휴장";
 }
 
 export interface TradeTick {

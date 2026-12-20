@@ -107,4 +107,24 @@ describe("render scheduler", () => {
     scheduler.destroy();
     vi.useRealTimers();
   });
+
+  it("returns to the committed frame when a newer frame is still queued", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const scheduler = new RenderScheduler();
+    const commits: string[] = [];
+    const generation = scheduler.activate("key", 0);
+    const submit = (key: string) => scheduler.submit("key", generation, {
+      priority: "immediate", key, render: () => key, commit: (image) => { commits.push(image); },
+    });
+    submit("ready");
+    await vi.advanceTimersByTimeAsync(1);
+    submit("refreshing");
+    await vi.advanceTimersByTimeAsync(10);
+    submit("ready");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(commits.at(-1)).toBe("ready");
+    scheduler.destroy();
+    vi.useRealTimers();
+  });
 });

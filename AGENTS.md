@@ -7,10 +7,11 @@
 ## 구조와 책임
 
 - `src/toss/auth-session.ts`: OAuth Client Credentials 단일 토큰 세션. Client Secret과 access token을 로그에 남기지 않는다.
-- `src/toss/rest-client.ts`: 공식 REST 엔드포인트(`/oauth2/token`, `/api/v1/stocks`, `/prices`, `/candles`)와 그룹별 호출 간격을 관리한다.
+- `src/toss/rest-client.ts`: 공식 REST 엔드포인트(`/oauth2/token`, `/api/v1/stocks`, `/prices`, `/price-limits`, `/candles`, `/market-calendar`)와 그룹별 호출 간격을 관리한다.
+- `src/toss/reference-price.ts`: 국내 상·하한가에서 KRX 기준가를 역산하는 순수 함수. 규칙에 맞지 않으면 일봉 종가를 쓰도록 `undefined`를 돌려준다.
 - `src/toss/websocket.ts`: `wss://openapi-ws.tossinvest.com/ws/v1` 하나를 공유하고 full-replace 구독, 60초 PING, 재연결을 담당한다.
 - `src/runtime.ts`: Stream Deck 액션과 API 상태를 연결한다. 여러 키의 같은 종목은 하나의 구독으로 합친다.
-- `src/runtime/`: 종목·거래일 상태, 갱신 요청 조정, 구독 목록과 100종목 한도 판정을 분리한다.
+- `src/runtime/`: 종목·거래일 상태, 갱신 요청 조정, 장 운영 시간, 구독 목록과 100종목 한도 판정을 분리한다.
 - `src/toss/response-validation.ts`: 외부 응답에서 플러그인이 사용하는 필드를 검증하고 정상 종목과 손상된 데이터를 분리한다.
 - `src/signals/`: 등락률·상하한가·이평선 시그널을 판단하는 순수 함수 탐지기. 세션(기준가·거래일)당 같은 (레벨/방향) 시그널은 1회만 발화한다.
 - `src/renderer/`: SVG 카드와 전역 10회/초 렌더 커밋 큐. 모든 틱을 그대로 `setImage`로 보내지 않으며, 비동기 커밋은 직렬 처리한다.
